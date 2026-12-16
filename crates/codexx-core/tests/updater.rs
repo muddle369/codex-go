@@ -1,9 +1,19 @@
 use codexx_core::update::{
-    Release, download_asset_to, is_newer_version, parse_version_tag, release_from_github_payload,
-    release_from_latest_json_payload, safe_asset_name, select_update_asset,
-    validate_downloaded_installer,
+    Release, UpdateDownloadProgress, cached_update_installer, download_asset_to,
+    download_update_with_progress, is_newer_version, parse_version_tag,
+    release_from_github_payload, release_from_latest_json_payload, safe_asset_name,
+    select_update_asset, update_download_directory, validate_downloaded_installer,
 };
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn macos_installer_name() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "CodexGO-test-macos-arm64.dmg"
+    } else {
+        "CodexGO-test-macos-x64.dmg"
+    }
+}
 
 #[test]
 fn parse_version_tag_accepts_prefix_and_suffix() {
@@ -29,7 +39,7 @@ fn github_payload_selects_platform_installer() {
             {"name": "source.zip", "browser_download_url": "https://example.test/source.zip"},
             {"name": "codexx-manager.exe", "browser_download_url": "https://example.test/manager.exe"},
             {"name": "CodexGO-1.0.9-windows-x64-setup.exe", "browser_download_url": "https://example.test/setup.exe"},
-            {"name": "CodexGO-1.0.9-macos-x64.dmg", "browser_download_url": "https://example.test/app.dmg"}
+            {"name": macos_installer_name(), "browser_download_url": "https://example.test/app.dmg"}
         ]
     }))
     .unwrap();
@@ -41,10 +51,7 @@ fn github_payload_selects_platform_installer() {
             Some("CodexGO-1.0.9-windows-x64-setup.exe")
         );
     } else if cfg!(target_os = "macos") {
-        assert_eq!(
-            release.asset_name.as_deref(),
-            Some("CodexGO-1.0.9-macos-x64.dmg")
-        );
+        assert_eq!(release.asset_name.as_deref(), Some(macos_installer_name()));
     } else {
         assert_eq!(release.asset_name.as_deref(), None);
     }
@@ -59,7 +66,7 @@ fn latest_json_payload_selects_platform_installer_without_github_api_shape() {
         "assets": [
             {"name": "source.zip", "url": "https://example.test/source.zip"},
             {"name": "CodexGO-1.1.6-windows-x64-setup.exe", "url": "https://example.test/setup.exe"},
-            {"name": "CodexGO-1.1.6-macos-x64.dmg", "url": "https://example.test/app.dmg"}
+            {"name": macos_installer_name(), "url": "https://example.test/app.dmg"}
         ]
     }))
     .unwrap();
@@ -72,10 +79,7 @@ fn latest_json_payload_selects_platform_installer_without_github_api_shape() {
             Some("CodexGO-1.1.6-windows-x64-setup.exe")
         );
     } else if cfg!(target_os = "macos") {
-        assert_eq!(
-            release.asset_name.as_deref(),
-            Some("CodexGO-1.1.6-macos-x64.dmg")
-        );
+        assert_eq!(release.asset_name.as_deref(), Some(macos_installer_name()));
     } else {
         assert_eq!(release.asset_name.as_deref(), None);
     }
@@ -97,7 +101,7 @@ fn asset_selection_prefers_current_platform_artifacts() {
             "https://example.test/setup.exe".to_string(),
         ),
         (
-            "CodexGO-1.0.9-macos-x64.dmg".to_string(),
+            macos_installer_name().to_string(),
             "https://example.test/app.dmg".to_string(),
         ),
     ];
@@ -107,7 +111,7 @@ fn asset_selection_prefers_current_platform_artifacts() {
         assert_eq!(selected.name, "CodexGO-1.0.9-windows-x64-setup.exe");
     } else if cfg!(target_os = "macos") {
         let selected = select_update_asset(&assets).unwrap();
-        assert_eq!(selected.name, "CodexGO-1.0.9-macos-x64.dmg");
+        assert_eq!(selected.name, macos_installer_name());
     } else {
         assert!(select_update_asset(&assets).is_none());
     }
@@ -133,6 +137,7 @@ fn asset_selection_prefers_native_macos_architecture_when_wrong_arch_is_first() 
     ];
 
     if cfg!(target_os = "macos") {
+        assert!(select_update_asset(&assets[..1]).is_none());
         let selected = select_update_asset(&assets).unwrap();
         assert!(
             selected.name.contains(&format!("-macos-{native_arch}.")),
@@ -167,6 +172,78 @@ fn download_asset_to_writes_bytes() {
     assert_eq!(std::fs::read(path).unwrap(), b"abcdef");
 }
 
+#[tokio::test]
+async fn download_progress_reports_written_bytes_with_or_without_total_size() {
+    for (header, body, expected_total) in [
+        ("Content-Length: 6", "abcdef", Some(6)),
+        (
+            "Transfer-Encoding: chunked",
+            "3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let release = serve_update_response(header, body).await;
+        let mut progress = Vec::new();
+        let result =
+            download_update_with_progress(&release, dir.path(), |item| progress.push(item))
+                .await
+                .unwrap();
+
+        assert_eq!(std::fs::read(result.installer_path).unwrap(), b"abcdef");
+        assert_eq!(
+            progress.first(),
+            Some(&UpdateDownloadProgress {
+                downloaded_bytes: 0,
+                total_bytes: expected_total
+            })
+        );
+        assert_eq!(
+            progress.last(),
+            Some(&UpdateDownloadProgress {
+                downloaded_bytes: 6,
+                total_bytes: expected_total
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn interrupted_download_never_replaces_the_previous_installer() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = serve_update_response("Content-Length: 6", "abc").await;
+    let installer = download_asset_to(&release, b"previous", dir.path()).unwrap();
+
+    assert!(
+        download_update_with_progress(&release, dir.path(), |_| {})
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(installer).unwrap(), b"previous");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+async fn serve_update_response(header: &str, body: &str) -> Release {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let response = format!("HTTP/1.1 200 OK\r\n{header}\r\nConnection: close\r\n\r\n{body}");
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(stream.read_u8().await.unwrap());
+        }
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    Release {
+        version: "v1.0.9".to_string(),
+        url: String::new(),
+        body: String::new(),
+        asset_name: Some(platform_installer_name().to_string()),
+        asset_url: Some(format!("http://{address}/installer")),
+    }
+}
+
 #[test]
 fn downloaded_installer_must_be_inside_update_directory() {
     let update_dir = tempfile::tempdir().unwrap();
@@ -189,11 +266,28 @@ fn downloaded_installer_accepts_current_platform_package() {
     );
 }
 
+#[test]
+fn update_cache_reuses_only_a_completed_package_for_that_version() {
+    let root = tempfile::tempdir().unwrap();
+    let name = platform_installer_name();
+    let directory = update_download_directory(root.path(), "v1.2.3").unwrap();
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join(".codexgo-update-test.part"), b"partial").unwrap();
+    assert!(cached_update_installer(root.path(), "v1.2.3", name).is_none());
+    let installer = directory.join(name);
+    std::fs::write(&installer, b"complete").unwrap();
+    assert_eq!(
+        cached_update_installer(root.path(), "1.2.3", name),
+        Some(installer.canonicalize().unwrap())
+    );
+    assert!(cached_update_installer(root.path(), "1.2.4", name).is_none());
+}
+
 fn platform_installer_name() -> &'static str {
     if cfg!(windows) {
         "CodexGO-test-windows-x64-setup.exe"
     } else if cfg!(target_os = "macos") {
-        "CodexGO-test-macos-arm64.dmg"
+        macos_installer_name()
     } else {
         "CodexGO-test-installer.bin"
     }

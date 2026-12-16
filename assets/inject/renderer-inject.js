@@ -804,6 +804,25 @@
       #${codexPlusMenuId}.codex-plus-sidebar-menu[hidden] {
         display: none !important;
       }
+      #${codexPlusMenuId}.codex-plus-sidebar-menu .codex-plus-trigger-meta {
+        display: contents;
+      }
+      #${codexPlusMenuId}.codex-plus-sidebar-inline-menu {
+        position: static !important;
+        display: inline-flex !important;
+        width: max-content !important;
+        height: 24px !important;
+        flex: 0 0 auto !important;
+        align-items: flex-end;
+        justify-content: flex-start;
+        margin: 0 !important;
+        padding: 0 !important;
+        pointer-events: auto;
+        -webkit-app-region: no-drag;
+      }
+      #${codexPlusMenuId}.codex-plus-sidebar-inline-menu[hidden] {
+        display: none !important;
+      }
       .codex-plus-sidebar-trigger {
         display: inline-flex;
         flex-direction: column;
@@ -859,6 +878,35 @@
         width: 24px;
         min-width: 24px;
         margin-top: 2px;
+      }
+      .codex-plus-sidebar-inline-menu .codex-plus-sidebar-trigger {
+        width: max-content;
+        height: 24px !important;
+        flex-direction: row;
+        align-items: flex-end;
+        gap: 6px;
+      }
+      .codex-plus-sidebar-inline-menu .codex-plus-sidebar-trigger .codex-plus-trigger-meta {
+        display: flex;
+        flex: 0 0 auto;
+        flex-direction: column;
+        align-items: stretch;
+        justify-content: flex-end;
+        gap: 2px;
+        min-width: 0;
+        padding-bottom: 1px;
+      }
+      .codex-plus-sidebar-inline-menu .codex-plus-sidebar-trigger .codex-plus-trigger-label {
+        width: max-content;
+        margin: 0;
+        font: 10px/11px system-ui, sans-serif;
+        text-align: left;
+      }
+      .codex-plus-sidebar-inline-menu .codex-plus-sidebar-trigger .codex-plus-status-line {
+        align-self: stretch;
+        width: 100%;
+        min-width: 0;
+        margin-top: 0;
       }
       .codex-plus-status-line {
         position: relative;
@@ -2390,6 +2438,8 @@
   let codexPlusWorkStateRuntimeInstalled = false;
   let codexPlusSidebarMenuObserver = null;
   let codexPlusSidebarMenuResizeObserver = null;
+  let codexPlusSidebarMenuMutationTargets = new Map();
+  let codexPlusSidebarMenuResizeTargets = new Set();
   let codexPlusSidebarMenuRepairFrame = 0;
   let codexPlusSidebarMenuLastPosition = "";
   let codexPlusSidebarMenuAnchor = null;
@@ -2452,20 +2502,23 @@
           && rect.height <= railRect.height / 2
           && !!node.querySelector("button, [role='button']");
       });
-      return anchor ? { rail, anchor } : null;
+      return anchor ? { rail, anchor, mode: "rail" } : null;
     }
     const sidebar = document.querySelector("#app-shell-sidebar, aside, nav[role='navigation']");
     if (!sidebar || !visible(sidebar)) return null;
-    const sidebarRect = sidebar.getBoundingClientRect();
-    const controls = Array.from(sidebar.querySelectorAll("button, [role='button']")).filter((button) => {
-      if (!visible(button)) return false;
+    const profileButton = Array.from(sidebar.querySelectorAll("button, [role='button']")).find((button) => {
       const labels = [button.getAttribute("aria-label"), button.getAttribute("title")];
-      const rect = button.getBoundingClientRect();
-      return labels.some((label) => /^(设置|打开设置|Settings|Open settings|有可用更新|Update available|Download update|打开个人资料菜单|Open profile menu)$/i.test(String(label || "").trim()))
-        && rect.top >= sidebarRect.top + sidebarRect.height / 2;
+      return labels.some((label) => /^(打开个人资料菜单|Open profile menu)$/i.test(String(label || "").trim()));
     });
-    controls.sort((left, right) => left.getBoundingClientRect().top - right.getBoundingClientRect().top);
-    return controls.length ? { rail: sidebar, anchor: controls[0] } : null;
+    if (!profileButton || !visible(profileButton)) return null;
+    let toolbar = profileButton.parentElement;
+    while (toolbar && toolbar !== sidebar && !String(toolbar.className || "").includes("h-toolbar")) {
+      toolbar = toolbar.parentElement;
+    }
+    if (!toolbar || toolbar === sidebar || !visible(toolbar)) return null;
+    const toolbarRect = toolbar.getBoundingClientRect();
+    if (toolbarRect.width < 180) return { rail: sidebar, anchor: toolbar, mode: "collapsed" };
+    return { rail: sidebar, anchor: toolbar, mode: "toolbar" };
   }
 
   function scheduleCodexPlusSidebarMenuRepair() {
@@ -2483,6 +2536,25 @@
     if (!resolved) {
       menu.hidden = true;
       return;
+    }
+    if (resolved.mode === "toolbar" || resolved.mode === "collapsed") {
+      const { anchor: toolbar, mode } = resolved;
+      menu.classList.toggle("codex-plus-sidebar-menu", mode !== "toolbar");
+      menu.classList.toggle("codex-plus-sidebar-inline-menu", mode === "toolbar");
+      if (mode === "collapsed") {
+        menu.hidden = true;
+        return;
+      }
+      menu.hidden = false;
+      if (menu.parentElement !== toolbar || menu !== toolbar.lastElementChild) {
+        toolbar.appendChild(menu);
+      }
+      return;
+    }
+    menu.classList.remove("codex-plus-sidebar-inline-menu");
+    menu.classList.add("codex-plus-sidebar-menu");
+    if (menu.parentElement !== document.body) {
+      document.body.appendChild(menu);
     }
     menu.hidden = false;
     const { anchor } = resolved;
@@ -2506,31 +2578,86 @@
     menu.style.setProperty("--codex-plus-sidebar-menu-top", `${top}px`);
   }
 
-  function installCodexPlusSidebarMenuObserver() {
-    if (codexPlusSidebarMenuObserver || !document.body) return;
+  function refreshCodexPlusSidebarMenuObservers(resolved) {
     const rootSelector = '[data-app-navigation-rail="true"], #app-shell-sidebar, aside, nav[role="navigation"]';
-    codexPlusSidebarMenuObserver = new MutationObserver((mutations) => {
-      const relevant = mutations.some((mutation) => {
-        const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-        if (target?.closest?.(`#${codexPlusMenuId}`)) return false;
-        const sidebar = codexPlusSidebarMenuRail || document.querySelector(rootSelector);
-        if (sidebar?.contains(target)) return true;
-        return [...mutation.addedNodes, ...mutation.removedNodes].some((node) => {
-          if (!(node instanceof Element)) return false;
-          return node.id === codexPlusMenuId || node.matches(rootSelector) || !!node.querySelector(rootSelector);
+    if (!codexPlusSidebarMenuObserver) {
+      codexPlusSidebarMenuObserver = new MutationObserver((mutations) => {
+        const menu = document.getElementById(codexPlusMenuId);
+        const relevant = mutations.some((mutation) => {
+          const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+          if (!target || target.closest?.(`#${codexPlusMenuId}`)) return false;
+          const observed = codexPlusSidebarMenuMutationTargets.get(mutation.target);
+          if (!observed) return false;
+          const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
+          if (menu && changedNodes.length && changedNodes.every((node) => node === menu || node.contains?.(menu))) {
+            return false;
+          }
+          if (observed.toolbar || observed.rootParent) return true;
+          return changedNodes.some((node) => {
+            if (!(node instanceof Element) || node === menu || node.contains(menu)) return false;
+            return node.matches(rootSelector) || !!node.querySelector(rootSelector);
+          });
         });
+        if (relevant) scheduleCodexPlusSidebarMenuRepair();
       });
-      if (relevant) scheduleCodexPlusSidebarMenuRepair();
-    });
-    codexPlusSidebarMenuObserver.observe(document.body, { childList: true, subtree: true });
-    codexPlusSidebarMenuResizeObserver = new ResizeObserver(scheduleCodexPlusSidebarMenuRepair);
-    window.addEventListener("resize", scheduleCodexPlusSidebarMenuRepair, { passive: true });
-    window.__codexPlusSidebarMenuCleanup = () => {
-      codexPlusSidebarMenuObserver?.disconnect();
-      codexPlusSidebarMenuResizeObserver?.disconnect();
-      cancelAnimationFrame(codexPlusSidebarMenuRepairFrame);
-      window.removeEventListener("resize", scheduleCodexPlusSidebarMenuRepair);
+      codexPlusSidebarMenuResizeObserver = new ResizeObserver(scheduleCodexPlusSidebarMenuRepair);
+      window.addEventListener("resize", scheduleCodexPlusSidebarMenuRepair, { passive: true });
+      window.__codexPlusSidebarMenuCleanup = () => {
+        codexPlusSidebarMenuObserver?.disconnect();
+        codexPlusSidebarMenuResizeObserver?.disconnect();
+        codexPlusSidebarMenuMutationTargets.clear();
+        codexPlusSidebarMenuResizeTargets.clear();
+        cancelAnimationFrame(codexPlusSidebarMenuRepairFrame);
+        window.removeEventListener("resize", scheduleCodexPlusSidebarMenuRepair);
+      };
+    }
+
+    const mutationTargets = new Map();
+    const addMutationTarget = (node, kind, subtree = false) => {
+      if (!node) return;
+      const current = mutationTargets.get(node) || { toolbar: false, rootParent: false, body: false, subtree: false };
+      current[kind] = true;
+      current.subtree ||= subtree;
+      mutationTargets.set(node, current);
     };
+    if (document.body) addMutationTarget(document.body, "body");
+    document.querySelectorAll(rootSelector).forEach((root) => {
+      addMutationTarget(root.parentElement, "rootParent");
+    });
+    if (resolved?.anchor) {
+      addMutationTarget(resolved.anchor, "toolbar", true);
+      addMutationTarget(resolved.anchor.parentElement, "rootParent");
+    }
+    const mutationTargetsChanged = mutationTargets.size !== codexPlusSidebarMenuMutationTargets.size
+      || [...mutationTargets].some(([node, options]) => {
+        const previous = codexPlusSidebarMenuMutationTargets.get(node);
+        return !previous || previous.toolbar !== options.toolbar
+          || previous.rootParent !== options.rootParent || previous.body !== options.body
+          || previous.subtree !== options.subtree;
+      });
+    if (mutationTargetsChanged) {
+      codexPlusSidebarMenuObserver.disconnect();
+      codexPlusSidebarMenuMutationTargets = mutationTargets;
+      mutationTargets.forEach((options, node) => {
+        codexPlusSidebarMenuObserver.observe(node, { childList: true, subtree: options.subtree });
+      });
+    }
+
+    const resizeTargets = new Set(
+      resolved ? [resolved.rail, resolved.anchor].filter(Boolean) : [],
+    );
+    const resizeTargetsChanged = resizeTargets.size !== codexPlusSidebarMenuResizeTargets.size
+      || [...resizeTargets].some((node) => !codexPlusSidebarMenuResizeTargets.has(node));
+    if (resizeTargetsChanged) {
+      codexPlusSidebarMenuResizeObserver.disconnect();
+      codexPlusSidebarMenuResizeTargets = resizeTargets;
+      resizeTargets.forEach((node) => codexPlusSidebarMenuResizeObserver.observe(node));
+    }
+  }
+
+  function installCodexPlusSidebarMenuObserver(resolved) {
+    if (!document.body) return;
+    refreshCodexPlusSidebarMenuObservers(resolved);
   }
 
   function codexPlusComposerWorkStatus() {
@@ -2667,17 +2794,17 @@
   }
 
   function installCodexPlusSidebarMenu() {
-    installCodexPlusSidebarMenuObserver();
-    const existing = document.getElementById(codexPlusMenuId);
     const resolved = codexPlusSidebarAnchor();
+    installCodexPlusSidebarMenuObserver(resolved);
     if (resolved && (codexPlusSidebarMenuAnchor !== resolved.anchor || codexPlusSidebarMenuRail !== resolved.rail)) {
-      codexPlusSidebarMenuResizeObserver?.disconnect();
-      codexPlusSidebarMenuResizeObserver?.observe(resolved.rail);
-      codexPlusSidebarMenuResizeObserver?.observe(resolved.anchor);
       codexPlusSidebarMenuAnchor = resolved.anchor;
       codexPlusSidebarMenuRail = resolved.rail;
+    } else if (!resolved) {
+      codexPlusSidebarMenuAnchor = null;
+      codexPlusSidebarMenuRail = null;
     }
-    if (existing && existing.parentElement === document.body && existing.dataset.codexPlusMenuVersion === "9") {
+    const existing = document.getElementById(codexPlusMenuId);
+    if (existing && existing.dataset.codexPlusMenuVersion === "11") {
       setCodexPlusTriggerLabel(existing.querySelector("button"));
       positionCodexPlusSidebarMenu();
       renderCodexPlusStatusLine();
@@ -2690,13 +2817,13 @@
     menu.id = codexPlusMenuId;
     menu.className = "codex-plus-sidebar-menu";
     menu.dataset.codexPlusMenu = "true";
-    menu.dataset.codexPlusMenuVersion = "9";
+    menu.dataset.codexPlusMenuVersion = "11";
     menu.hidden = true;
     const trigger = document.createElement("button");
     trigger.type = "button";
     trigger.className = "codex-plus-sidebar-trigger";
     trigger.dataset.codexPlusTriggerInstalled = "7";
-    trigger.innerHTML = '<img class="codex-plus-sidebar-logo" alt="" aria-hidden="true" draggable="false"><span class="codex-plus-trigger-label" data-codex-plus-trigger-label></span><span class="codex-plus-status-line" data-codex-plus-status-line="true" data-status="checking"></span>';
+    trigger.innerHTML = '<img class="codex-plus-sidebar-logo" alt="" aria-hidden="true" draggable="false"><span class="codex-plus-trigger-meta"><span class="codex-plus-trigger-label" data-codex-plus-trigger-label></span><span class="codex-plus-status-line" data-codex-plus-status-line="true" data-status="checking"></span></span>';
     trigger.querySelector("img").src = window.__CODEX_PLUS_LOGO__ || "";
     trigger.addEventListener("click", (event) => {
       event.preventDefault();
@@ -5818,6 +5945,308 @@
       }
     };
     tick();
+  }
+
+  function normalizeCodexGoModelHealth(data) {
+    const hourMs = 3600000;
+    const timestamp = (value) => {
+      if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return NaN;
+      const numeric = Number(value);
+      return Number.isFinite(numeric) ? (numeric < 1e12 ? numeric * 1000 : numeric) : Date.parse(value);
+    };
+    const percent = (value) => {
+      if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+      const numeric = Number(value);
+      return Number.isFinite(numeric) ? Math.min(100, Math.max(0, numeric)) : null;
+    };
+    const start = timestamp(data?.window_start);
+    const end = timestamp(data?.window_end);
+    const anchor = Number.isFinite(start) ? start : end - 24 * hourMs;
+    const recentStart = anchor + 12 * hourMs;
+    const models = new Map();
+    for (const row of Array.isArray(data?.models) ? data.models : []) {
+      const name = String(row?.model_name || "").trim();
+      if (!name) continue;
+      const hours = Array.from({ length: 12 }, (_, index) => ({ time: recentStart + index * hourMs, rate: null }));
+      for (const point of Array.isArray(row.recent_success_series) ? row.recent_success_series : []) {
+        const index = Math.floor((timestamp(point?.ts ?? point?.timestamp ?? point?.time) - recentStart) / hourMs);
+        if (hours[index]) hours[index].rate = percent(point?.success_rate ?? point?.successRate);
+      }
+      models.set(name, { rate: percent(row.success_rate), hours });
+    }
+    return models;
+  }
+
+  function codexGoModelHealthTone(rate) {
+    return rate == null ? "empty" : rate < 60 ? "low" : rate < 90 ? "medium" : "high";
+  }
+
+  function installCodexGoModelPicker() {
+    window.__codexGoModelPickerCleanup?.();
+    const selector = '[role="menu"][class*="ModelPickerDropdownContent"]';
+    const quickProfileId = "codexx-quick";
+    const families = ["GPT", "Claude", "Gemini", "Grok", "其他"];
+    const abort = new AbortController();
+    const events = { capture: true, signal: abort.signal };
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+    let attached, observer, rowsObserver, disposePanel, scheduled = 0;
+    let cache = new Map(), cacheUntil = 0, loading;
+    let aggregate = true;
+    const style = document.createElement("style");
+    style.textContent = `
+      [data-codex-go-picker]:has([data-model-picker-view="advanced"]) { width:clamp(288.4px,var(--cg-picker-width,304px),453.2px)!important }
+      [data-codex-go-picker] [data-model-picker-view="advanced"]:has(.codex-go-picker) { height:min(384px,var(--app-menu-max-height,384px))!important }
+      [data-codex-go-picker] [class*="ModelListMotion"]:has(.codex-go-picker),[data-codex-go-picker-list] { max-height:min(380px,calc(var(--app-menu-max-height,384px) - 4px))!important }
+      [data-codex-go-picker-list] { display:flex!important;flex-direction:column;overflow:hidden!important }
+      [data-codex-go-picker-list]>[role="menuitemradio"] { display:none!important }
+      .codex-go-picker { box-sizing:border-box;display:flex;flex-direction:column;height:min(350px,calc(var(--app-menu-max-height,384px) - 34px));min-height:0;gap:5px;padding:2px 6px;color:inherit;font-size:12px;line-height:1.3;--cg-empty:#8d94a1;--cg-low:#e56866;--cg-medium:#e8a631;--cg-high:#28a578 }
+      .codex-go-picker button,.codex-go-picker input { font:inherit;color:inherit }
+      .codex-go-picker button { margin:0;border:0;background:transparent;cursor:pointer }
+      .codex-go-picker button:focus-visible,.codex-go-picker input:focus-visible { outline:1px solid #7775e8;outline-offset:-1px }
+      .codex-go-picker-tools { display:flex;align-items:center;gap:6px;flex:none }
+      .codex-go-picker input { flex:1;min-width:0;padding:5px 8px;border:1px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:7px;background:color-mix(in srgb,currentColor 4%,transparent);user-select:text }
+      .codex-go-picker-switch { display:flex;align-items:center;gap:5px;white-space:nowrap;padding:4px 0 }
+      .codex-go-picker-switch[hidden],.codex-go-picker-note[hidden] { display:none }
+      .codex-go-picker-switch span { width:24px;height:14px;border-radius:9px;background:color-mix(in srgb,currentColor 24%,transparent);position:relative }
+      .codex-go-picker-switch[aria-checked="true"] span { background:#6466e9 }
+      .codex-go-picker-switch span::after { content:"";position:absolute;inset:2px auto auto 2px;width:10px;height:10px;border-radius:50%;background:#fff }
+      .codex-go-picker-switch[aria-checked="true"] span::after { left:12px }
+      .codex-go-picker-columns { display:grid;grid-template-columns:minmax(50px,var(--cg-family)) minmax(63px,var(--cg-series)) minmax(0,1fr);border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:8px;flex:1;min-height:0;overflow:hidden }
+      .codex-go-picker-columns[data-flat] { grid-template-columns:minmax(0,1fr) }
+      .codex-go-picker-column { min-width:0;overflow:auto;overscroll-behavior:contain;padding:3px;scrollbar-width:thin }
+      .codex-go-picker-column+.codex-go-picker-column { border-left:1px solid color-mix(in srgb,currentColor 11%,transparent) }
+      .codex-go-picker .codex-go-picker-row { box-sizing:border-box;width:100%;min-height:29px;display:flex;align-items:center;gap:4px;padding:3px 4px;border-radius:5px;text-align:left;white-space:nowrap }
+      .codex-go-picker .codex-go-picker-row:hover { background:color-mix(in srgb,currentColor 7%,transparent) }
+      .codex-go-picker-row[aria-pressed="true"] { background:color-mix(in srgb,#7169ed 17%,transparent);font-weight:600 }
+      .codex-go-picker-row:disabled { opacity:.55;cursor:not-allowed }
+      .codex-go-picker-label { min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap }
+      .codex-go-picker-health { display:grid;grid-template-columns:16.5px 41px;grid-template-rows:13px 2.5px;gap:1px 2px;flex:none;align-items:start }
+      .codex-go-picker-badge { display:grid;place-items:center;border-radius:4px;background:color-mix(in srgb,var(--cg-tone) 25%,transparent);color:inherit;font-size:9px;font-weight:650;line-height:1;font-variant-numeric:tabular-nums }
+      .codex-go-picker-icon { width:16.5px;height:16.5px;grid-row:span 2 }
+      .codex-go-picker-rate { width:100%;height:13px }
+      .codex-go-picker-hours { width:100%;display:grid;grid-column:2;grid-row:2;grid-template-columns:repeat(12,minmax(0,1fr));gap:1px }
+      .codex-go-picker-hours span { height:2.5px;border-radius:.5px;background:var(--cg-tone) }
+      .codex-go-picker-note { text-align:right;font-size:10px;opacity:.65;white-space:nowrap;flex:none }
+      .codex-go-picker-empty { padding:6px;opacity:.65;white-space:nowrap }
+    `;
+    document.head.append(style);
+    const element = (tag, suffix, text) => {
+      const node = document.createElement(tag);
+      if (suffix) node.className = `codex-go-picker-${suffix}`;
+      if (text != null) node.textContent = text;
+      return node;
+    };
+    function health(name) {
+      const data = cache.get(name);
+      const label = data?.rate == null ? "—" : `${data.rate.toFixed(1)}%`;
+      const status = element("span", "health");
+      status.title = `24 小时成功率：${label}`;
+      status.style.setProperty("--cg-tone", `var(--cg-${codexGoModelHealthTone(data?.rate)})`);
+      const icon = element("span", "badge codex-go-picker-icon");
+      icon.innerHTML = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M.7 6h2.4L4.7 2l2.2 8 1.4-4h3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      const rate = element("span", "badge codex-go-picker-rate", label);
+      rate.setAttribute("aria-label", status.title);
+      const hours = element("span", "hours");
+      for (let index = 0; index < 12; index++) {
+        const slot = data?.hours[index];
+        const point = element("span");
+        const time = Number.isFinite(slot?.time) ? new Date(slot.time).toLocaleString() : `${12 - index} 小时前`;
+        point.title = `${time} · ${slot?.rate == null ? "无数据" : `${slot.rate.toFixed(1)}%`}`;
+        point.style.setProperty("--cg-tone", `var(--cg-${codexGoModelHealthTone(slot?.rate)})`);
+        hours.append(point);
+      }
+      status.append(icon, rate, hours);
+      return status;
+    }
+    function refreshHealth() {
+      if (Date.now() < cacheUntil) return Promise.resolve();
+      if (!loading) loading = postJson("/codex-model-health", {}).then((result) => {
+        const ok = result?.status === "ok";
+        cache = ok ? normalizeCodexGoModelHealth(result.data) : new Map();
+        cacheUntil = Date.now() + (ok ? 180000 : 15000);
+      }).finally(() => { loading = null; });
+      return loading;
+    }
+    function mount(menu) {
+      if (menu.querySelector("[data-model-picker-view]")?.dataset.modelPickerView !== "advanced"
+        || codexPlusBackendSettings.enhancementsEnabled === false) return;
+      const source = menu.querySelector('[role="menuitemradio"]')?.parentElement;
+      if (!source || source.querySelector(".codex-go-picker")) return;
+      const nativeRows = () => Array.from(source.querySelectorAll(':scope > [role="menuitemradio"]'));
+      const quick = codexPlusBackendSettings.relayProfilesEnabled !== false && codexPlusBackendSettings.activeRelayId === quickProfileId;
+      const panel = document.createElement("div");
+      panel.className = "codex-go-picker";
+      menu.dataset.codexGoPicker = "";
+      source.dataset.codexGoPickerList = "";
+      const tools = element("div", "tools");
+      const input = element("input");
+      input.type = "search";
+      input.placeholder = "搜索模型";
+      input.setAttribute("aria-label", "搜索模型");
+      const toggle = element("button", "switch");
+      toggle.type = "button";
+      toggle.hidden = !quick;
+      toggle.setAttribute("role", "switch");
+      toggle.append(element("span"), document.createTextNode("聚合显示"));
+      const columns = element("div", "columns");
+      const note = element("div", "note", "24 小时成功率 / 近 12 小时状态");
+      note.hidden = !quick;
+      tools.append(input, toggle);
+      panel.append(tools, columns, note);
+      source.append(panel);
+      const measure = document.createElement("canvas").getContext("2d");
+      const font = getComputedStyle(panel);
+      if (measure) measure.font = `600 ${font.fontSize} ${font.fontFamily}`;
+      const width = (labels, min, max, padding) => Math.min(max, Math.max(min, Math.ceil(Math.max(0, ...labels.map((label) => measure?.measureText(label).width ?? label.length * 7))) + padding));
+      let familyChoice, seriesChoice;
+      function render(keep = 0, focusKey) {
+        const offsets = Array.from(columns.children, (node) => node.scrollTop);
+        const query = input.value.trim().toLowerCase();
+        const models = nativeRows().map((native) => {
+          const name = (native.querySelector('[data-menu-row-content] .truncate.whitespace-nowrap')?.textContent ?? native.textContent).trim();
+          const family = families.find((label) => name.toLowerCase().startsWith(label.toLowerCase())) ?? "其他";
+          const split = name.lastIndexOf("_");
+          const variant = split > name.indexOf("_") ? name.slice(split + 1) : "";
+          const series = variant ? name.slice(0, split) : name;
+          const prefix = `${family.toLowerCase()}_`;
+          return { native, name, family, series, short: series.toLowerCase().startsWith(prefix) ? series.slice(prefix.length) : series, variant };
+        }).filter(({ name }) => name);
+        const selected = models.find(({ native }) => native.getAttribute("aria-checked") === "true");
+        const matches = models.filter(({ name, family }) => name.toLowerCase().includes(query) || family.toLowerCase().includes(query));
+        const grouped = quick && aggregate;
+        const showFamilies = families.filter((family) => matches.some((model) => model.family === family));
+        const wantedFamily = familyChoice ?? selected?.family;
+        const family = showFamilies.includes(wantedFamily) ? wantedFamily : showFamilies[0];
+        const members = matches.filter((model) => model.family === family);
+        const series = Array.from(new Map(members.map((model) => [model.series, model.short]))).sort(([left], [right]) => collator.compare(right, left));
+        const wantedSeries = seriesChoice ?? selected?.series;
+        const chosen = series.some(([key]) => key === wantedSeries) ? wantedSeries : series[0]?.[0];
+        const variants = members.filter((model) => model.series === chosen);
+        const first = width(showFamilies, 60, 100, 28);
+        const second = width(series.map(([, label]) => label), 85, 223, 29);
+        const third = width(variants.map(({ variant, name }) => variant || name), 110, 226, 90);
+        const total = grouped ? first + second + third + 23 : width(matches.map(({ name }) => name), 288.4, 453.2, quick ? 112 : 54);
+        menu.style.setProperty("--cg-picker-width", `${total}px`);
+        columns.style.setProperty("--cg-family", `${first}px`);
+        columns.style.setProperty("--cg-series", `${Math.min(second, 453.2 - first - 128)}px`);
+        columns.toggleAttribute("data-flat", !grouped);
+        toggle.setAttribute("aria-checked", String(aggregate));
+        function column(label) {
+          const node = element("div", "column");
+          node.setAttribute("role", "group");
+          node.setAttribute("aria-label", label);
+          return node;
+        }
+        function button(label, key, active) {
+          const row = element("button", "row");
+          row.type = "button";
+          row.dataset.cgKey = key;
+          row.title = label;
+          row.setAttribute("aria-pressed", String(active));
+          row.append(element("span", "label", label));
+          return row;
+        }
+        function modelButton(model, short) {
+          const row = button(short && model.variant ? model.variant : model.name, `model:${model.name}`, selected?.native === model.native);
+          row.title = model.name;
+          row.setAttribute("aria-label", model.name);
+          row.disabled = model.native.getAttribute("aria-disabled") === "true" || model.native.hasAttribute("data-disabled");
+          if (selected?.native === model.native) row.append(element("span", "", "✓"));
+          if (quick) row.append(health(model.name));
+          row.addEventListener("click", () => { if (model.native.isConnected) model.native.click(); });
+          return row;
+        }
+        if (grouped) {
+          const familyColumn = column("家族"), seriesColumn = column("系列"), variantColumn = column("变体");
+          for (const name of showFamilies) {
+            const key = `family:${name}`;
+            const row = button(name, key, name === family);
+            row.append(element("span", "", "›"));
+            row.addEventListener("click", () => { familyChoice = name; seriesChoice = ""; render(1, key); });
+            familyColumn.append(row);
+          }
+          for (const [name, label] of series) {
+            const key = `series:${name}`;
+            const row = button(label, key, name === chosen);
+            row.title = name;
+            row.append(element("span", "", "›"));
+            row.addEventListener("click", () => { familyChoice = family; seriesChoice = name; render(2, key); });
+            seriesColumn.append(row);
+          }
+          variantColumn.append(...variants.map((model) => modelButton(model, true)));
+          if (!matches.length) familyColumn.append(element("div", "empty", "无匹配"));
+          columns.replaceChildren(familyColumn, seriesColumn, variantColumn);
+        } else {
+          const list = column("模型");
+          list.append(...matches.map((model) => modelButton(model, false)));
+          if (!matches.length) list.append(element("div", "empty", "没有匹配的模型"));
+          columns.replaceChildren(list);
+        }
+        Array.from(columns.children).slice(0, keep).forEach((node, index) => { node.scrollTop = offsets[index] ?? 0; });
+        if (focusKey) columns.querySelector(`[data-cg-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
+      }
+      input.addEventListener("input", () => render());
+      toggle.addEventListener("click", () => { aggregate = !aggregate; render(); });
+      panel.addEventListener("keydown", (event) => { if (event.key !== "Escape") event.stopPropagation(); });
+      panel.addEventListener("pointermove", (event) => event.stopPropagation());
+      disposePanel = () => {
+        panel.remove();
+        delete source.dataset.codexGoPickerList;
+        delete menu.dataset.codexGoPicker;
+        menu.style.removeProperty("--cg-picker-width");
+      };
+      rowsObserver = new MutationObserver((records) => {
+        if (records.some(({ addedNodes, removedNodes }) => [...addedNodes, ...removedNodes].some((node) => node.matches?.('[role="menuitemradio"]')))) render(3, document.activeElement?.dataset.cgKey);
+      });
+      rowsObserver.observe(source, { childList: true });
+      render();
+      if (quick) void refreshHealth().then(() => {
+        if (!panel.isConnected || abort.signal.aborted) return;
+        render(3, document.activeElement?.dataset.cgKey);
+      });
+    }
+    function attach() {
+      const menu = document.querySelector(`${selector}[data-state="open"]`);
+      if (!menu || menu === attached) return;
+      const view = menu.querySelector("[data-model-picker-view]");
+      if (!view) return;
+      observer?.disconnect();
+      rowsObserver?.disconnect();
+      disposePanel?.();
+      attached = menu;
+      observer = new MutationObserver(() => {
+        if (menu.dataset.state === "open") mount(menu);
+        else {
+          observer.disconnect();
+          rowsObserver?.disconnect();
+          disposePanel?.();
+          disposePanel = null;
+          attached = null;
+        }
+      });
+      observer.observe(view, { attributes: true, attributeFilter: ["data-model-picker-view"] });
+      observer.observe(menu, { attributes: true, attributeFilter: ["data-state"] });
+      mount(menu);
+    }
+    function scheduleAttach(event) {
+      if (!event.target.closest?.(`${selector}, button[aria-haspopup="menu"][class*="button-composer"]`) || scheduled) return;
+      scheduled = requestAnimationFrame(() => { scheduled = 0; attach(); });
+    }
+    document.addEventListener("pointerdown", scheduleAttach, events);
+    document.addEventListener("focusin", scheduleAttach, events);
+    document.addEventListener("keydown", (event) => {
+      if (["Enter", " ", "ArrowDown"].includes(event.key)) scheduleAttach(event);
+    }, events);
+    window.__codexGoModelPickerCleanup = () => {
+      abort.abort();
+      cancelAnimationFrame(scheduled);
+      observer?.disconnect();
+      rowsObserver?.disconnect();
+      disposePanel?.();
+      style.remove();
+      delete window.__codexGoModelPickerCleanup;
+    };
+    attach();
   }
 
   function patchCodexModelWhitelist() {
@@ -9550,7 +9979,7 @@
   }
 
   function isExtensionUiNode(node) {
-    return !!node?.closest?.(`.codex-delete-toast, .codex-delete-confirm-overlay, .codex-plus-modal-overlay, .${projectMoveOverlayClass}, .${timelineClass}, .codex-conversation-timeline, .${codexServiceTierBadgeClass}, .codex-zed-remote-button, .codex-zed-remote-toast, #codex-plus-menu`);
+    return !!node?.closest?.(`.codex-delete-toast, .codex-delete-confirm-overlay, .codex-plus-modal-overlay, .${projectMoveOverlayClass}, .${timelineClass}, .codex-conversation-timeline, .${codexServiceTierBadgeClass}, .codex-zed-remote-button, .codex-zed-remote-toast, .codex-go-picker, #codex-plus-menu`);
   }
 
   function scanRelevantSelector() {
@@ -9629,6 +10058,7 @@
   void loadCodexServiceTierState();
   installUpstreamBranchDropdownAdapter();
   installUpstreamWorktreeNativeAdapter();
+  installCodexGoModelPicker();
   scan();
   window.__codexProjectMoveApplyProjection = applyProjectMoveProjection;
   window.__codexProjectMoveReadProjection = readProjectMoveProjection;

@@ -1134,6 +1134,26 @@ fn injection_script_keeps_sidebar_badge_above_controls_without_update_button() {
 }
 
 #[test]
+fn injection_script_renders_recent_model_health_buckets() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("renderer-inject.js");
+    std::fs::write(&script_path, assets::renderer_script()).unwrap();
+    let output = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/model_picker_health_harness.cjs"
+        ))
+        .arg(script_path)
+        .output()
+        .expect("node should run model picker health tests");
+    assert!(
+        output.status.success(),
+        "model picker health tests failed\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn injection_script_embeds_logo_from_bundled_png() {
     let script = assets::injection_script(57321);
     let assignment = script

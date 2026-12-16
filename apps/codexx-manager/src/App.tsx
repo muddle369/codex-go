@@ -14,7 +14,7 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import codexxLogo from "../../../assets/images/codex-go-png.png";
 import { BRAND } from "./brand";
@@ -504,13 +504,13 @@ type UpdateResult = CommandResult<{
   launched?: boolean;
   codexRunning?: boolean;
   needsForceQuit?: boolean;
-  progress?: number;
 }>;
 
-type UpdateInstallProgress = {
-  active: boolean;
-  percent: number;
-  message: string;
+type UpdatePhase = "checking" | "downloading" | "installing";
+
+type UpdateDownloadProgress = {
+  downloadedBytes: number;
+  totalBytes: number | null;
 };
 
 type ScriptMarketItem = {
@@ -776,12 +776,11 @@ export function App() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [watcher, setWatcher] = useState<WatcherResult | null>(null);
   const [update, setUpdate] = useState<UpdateResult | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [updateInstallProgress, setUpdateInstallProgress] = useState<UpdateInstallProgress>({
-    active: false,
-    percent: 0,
-    message: "尚未开始下载安装包。",
-  });
+  const [updatePhase, setUpdatePhase] = useState<UpdatePhase | null>(null);
+  const updateBusyRef = useRef(false);
+  const [updateCheckMessage, setUpdateCheckMessage] = useState("");
+  const [updateActionError, setUpdateActionError] = useState("");
+  const [updateDownloadProgress, setUpdateDownloadProgress] = useState<UpdateDownloadProgress | null>(null);
   const [scriptMarket, setScriptMarket] = useState<ScriptMarketResult | null>(null);
   const [themeMarket, setThemeMarket] = useState<ThemeMarketResult | null>(null);
   const [themeMarketRefreshing, setThemeMarketRefreshing] = useState(false);
@@ -1292,144 +1291,96 @@ export function App() {
     }
   };
 
-  const checkUpdate = async (silent = false) => {
-    if (checkingUpdate || updateInstallProgress.active) return;
-    setCheckingUpdate(true);
+  const withUpdatePhase = async (phase: UpdatePhase, task: () => Promise<void>) => {
+    if (updateBusyRef.current) return;
+    updateBusyRef.current = true;
+    setUpdatePhase(phase);
     try {
-      const result = await run(() => call<UpdateResult>("check_update"));
-      if (result) {
-        setUpdate(result);
-        if (!silent || result.updateAvailable) {
-          showNotice("GitHub Release 检查", result.message, result.status);
-        }
-      }
+      await task();
     } finally {
-      setCheckingUpdate(false);
+      updateBusyRef.current = false;
+      setUpdatePhase(null);
     }
   };
 
-  const applyDownloadedUpdate = async (installerPath: string, forceCodexQuit = false) => {
-    setUpdateInstallProgress({ active: true, percent: 100, message: "正在准备启动安装程序…" });
-    const result = await run(() =>
-      call<UpdateResult>("apply_downloaded_update", {
-        installerPath,
-        forceCodexQuit,
-        debugPort: numberOrDefault(launchForm.debugPort, 9329),
-      }),
-    );
-    if (!result) {
-      setUpdateInstallProgress({ active: false, percent: 100, message: "启动安装程序失败，请重试。" });
-      return;
+  const checkUpdate = (silent = false) => withUpdatePhase("checking", async () => {
+    if (!silent) setUpdateCheckMessage("");
+    try {
+      const result = await call<UpdateResult>("check_update");
+      setUpdate(result);
+      setUpdateActionError("");
+      if (!silent && !result.updateAvailable) setUpdateCheckMessage(result.message);
+    } catch (error) {
+      logDiagnostic("manager.update.check_failed", { error: stringifyError(error) });
+      if (!silent) setUpdateCheckMessage("暂时无法检查更新，请稍后重试。");
     }
-    setUpdate((current) => ({ ...(current ?? result), ...result }));
-    if (result.needsForceQuit && platformKind === "macos") {
-      setUpdateInstallProgress({ active: false, percent: 100, message: result.message });
-      const forceConfirmed = await confirm(
-        "Codex 未能在 5 秒内正常退出。强制关闭可能丢失尚未发送的输入或正在执行的任务，是否强制关闭并继续？",
-        {
-          title: "强制关闭 Codex",
+  });
+
+  const installDownloadedUpdate = () => {
+    const installerPath = update?.readyToInstall && update.installedPath;
+    if (!installerPath || update?.launched) return;
+    return withUpdatePhase("installing", async () => {
+      setUpdateActionError("");
+      const message = platformKind === "macos"
+        ? `请先保存工作。继续后，${BRAND.productName} 将尝试退出 Codex、打开 DMG，然后退出自身。如果 Codex 无法正常退出，会再次询问。`
+        : `请先保存工作并手动退出 Codex。继续后，${BRAND.productName} 将检查 Codex 是否已退出，启动安装程序，然后退出自身。`;
+      try {
+        if (!await confirm(message, {
+          title: `安装 ${update.latestVersion ?? "新版本"}`,
           kind: "warning",
-          okLabel: "强制关闭并继续",
+          okLabel: "继续安装",
           cancelLabel: "取消",
-        },
-      );
-      if (forceConfirmed) await applyDownloadedUpdate(installerPath, true);
-      return;
-    }
-    if (!isSuccessStatus(result.status)) {
-      setUpdateInstallProgress({ active: false, percent: 100, message: result.message });
-      showNotice("更新安装", result.message, result.status);
-      return;
-    }
-    setUpdateInstallProgress({ active: true, percent: 100, message: result.message });
-    showNotice("更新安装", result.message, result.status);
-  };
-
-  const confirmAndApplyUpdate = async (installerPath: string) => {
-    const message =
-      platformKind === "windows"
-        ? "请先保存工作并手动退出 Codex。点击继续后，CodexGO 将检查 Codex 是否已退出，启动系统安装程序，然后退出自身。"
-        : platformKind === "macos"
-          ? "请先保存工作。点击继续后，CodexGO 将尝试正常退出 Codex、挂载 DMG，然后退出自身；若 Codex 无法正常退出，会再次询问是否强制关闭。"
-          : "请保存工作并退出 Codex。点击继续后将启动安装程序并退出 CodexGO。";
-    const confirmed = await confirm(message, {
-      title: `安装 ${update?.latestVersion ?? "新版本"}`,
-      kind: "warning",
-      okLabel: "继续安装",
-      cancelLabel: "取消",
-    });
-    if (confirmed) await applyDownloadedUpdate(installerPath);
-  };
-
-  const performUpdate = async () => {
-    if (updateInstallProgress.active || checkingUpdate) return;
-    if (update?.installedPath && update.readyToInstall) {
-      await confirmAndApplyUpdate(update.installedPath);
-      return;
-    }
-    const release =
-      update?.latestVersion && update.assetName && update.assetUrl
-        ? {
-            version: update.latestVersion,
-            url: "",
-            body: update.releaseSummary ?? "",
-            asset_name: update.assetName,
-            asset_url: update.assetUrl,
-          }
-        : null;
-    setUpdateInstallProgress({
-      active: true,
-      percent: 8,
-      message: "正在准备安装包下载…",
-    });
-    const startedAt = Date.now();
-    const progressTimer = window.setInterval(() => {
-      setUpdateInstallProgress((current) => {
-        if (!current.active) return current;
-        const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
-        const nextPercent =
-          elapsedSeconds < 3
-            ? Math.min(24, current.percent + 4)
-            : elapsedSeconds < 15
-              ? Math.min(68, current.percent + 3)
-              : elapsedSeconds < 45
-                ? Math.min(86, current.percent + 1)
-                : Math.min(99, current.percent + 0.2);
-        const message =
-          elapsedSeconds < 3
-            ? "正在获取 GitHub Release 信息…"
-            : elapsedSeconds < 15
-              ? "正在下载安装包…"
-              : elapsedSeconds < 45
-                ? "正在写入安装包…"
-                : "下载耗时较长，请保持窗口打开；完成或失败后会自动更新状态。";
-        return { ...current, percent: nextPercent, message };
-      });
-    }, 500);
-    try {
-      const result = await run(() => call<UpdateResult>("download_update", { release }));
-      if (result) {
-        setUpdate((current) => ({ ...(current ?? result), ...result }));
-        setUpdateInstallProgress({
-          active: false,
-          percent: isSuccessStatus(result.status) ? 100 : 0,
-          message: result.message,
+        })) return;
+        const apply = (forceCodexQuit: boolean) => call<UpdateResult>("apply_downloaded_update", {
+          installerPath,
+          forceCodexQuit,
+          debugPort: numberOrDefault(launchForm.debugPort, 9329),
         });
-        if (isSuccessStatus(result.status) && result.installedPath) {
-          await confirmAndApplyUpdate(result.installedPath);
-        } else {
-          showNotice("更新下载", result.message, result.status);
+        let result = await apply(false);
+        if (result.needsForceQuit && platformKind === "macos") {
+          if (!await confirm("Codex 未能正常退出。强制关闭可能丢失未发送的输入或中断正在执行的任务，是否强制关闭并继续？", {
+            title: "强制关闭 Codex",
+            kind: "warning",
+            okLabel: "强制关闭并继续",
+            cancelLabel: "取消",
+          })) return;
+          result = await apply(true);
         }
-      } else {
-        setUpdateInstallProgress({
-          active: false,
-          percent: 0,
-          message: "安装更新失败，请查看错误提示后重试。",
-        });
+        setUpdate((current) => current && { ...current, ...result });
+        if (!result.launched) setUpdateActionError(result.message);
+      } catch (error) {
+        logDiagnostic("manager.update.install_failed", { error: stringifyError(error) });
+        setUpdateActionError("暂时无法启动安装程序，请重试。");
       }
-    } finally {
-      window.clearInterval(progressTimer);
-    }
+    });
+  };
+
+  const downloadUpdate = () => {
+    if (!update?.updateAvailable || !update.latestVersion || !update.assetName || !update.assetUrl || update.readyToInstall) return;
+    const release = {
+      version: update.latestVersion,
+      url: "",
+      body: update.releaseSummary ?? "",
+      asset_name: update.assetName,
+      asset_url: update.assetUrl,
+    };
+    return withUpdatePhase("downloading", async () => {
+      setUpdateActionError("");
+      setUpdateDownloadProgress(null);
+      const onProgress = new Channel<UpdateDownloadProgress>();
+      onProgress.onmessage = setUpdateDownloadProgress;
+      try {
+        const result = await call<UpdateResult>("download_update", { release, onProgress });
+        if (result.readyToInstall && result.installedPath) {
+          setUpdate((current) => current && { ...current, ...result });
+        } else {
+          setUpdateActionError(result.message);
+        }
+      } catch (error) {
+        logDiagnostic("manager.update.download_failed", { error: stringifyError(error) });
+        setUpdateActionError("暂时无法下载安装包，请重试。");
+      }
+    });
   };
 
   const saveSettings = async () => {
@@ -1836,6 +1787,7 @@ export function App() {
         autoLaunchSuppressedRef.current = false;
       }
       if (startupResult?.launchPanel) {
+        void checkUpdate(true);
         await refreshOverview(true);
         await refreshSettings(true);
         return;
@@ -1960,8 +1912,6 @@ export function App() {
       installEntrypoints,
       uninstallEntrypoints,
       repairShortcuts,
-      checkUpdate,
-      performUpdate,
       saveSettings,
       saveSettingsValue,
       refreshSettings,
@@ -2121,7 +2071,7 @@ export function App() {
       disableWatcher: () => watcherAction("disable_watcher"),
       toggleTheme: () => setTheme((current) => (current === "dark" ? "light" : "dark")),
     }),
-    [route, launchForm, settingsForm, settings, startup, removeOwnedData, update, logs, diagnostics, theme, relayFiles, localSessions, zedRemoteProjects, selectedProviderSyncTarget, envConflicts],
+    [route, launchForm, settingsForm, settings, startup, removeOwnedData, logs, diagnostics, theme, relayFiles, localSessions, zedRemoteProjects, selectedProviderSyncTarget, envConflicts],
   );
   const hasUpdate = update?.updateAvailable === true;
 
@@ -2133,19 +2083,7 @@ export function App() {
             <img src={codexxLogo} alt={BRAND.productName} />
           </div>
           <div className="brand-copy">
-            <div className="brand-title-row">
-              <div className="brand-title">{BRAND.productName}</div>
-              {hasUpdate ? (
-                <button
-                  className="update-dot"
-                  onClick={() => void navigate("about")}
-                  title={`发现新版本 ${update?.latestVersion ?? ""}`}
-                  type="button"
-                >
-                  <CircleArrowUp className="h-4 w-4" aria-hidden="true" />
-                </button>
-              ) : null}
-            </div>
+            <div className="brand-title">{BRAND.productName}</div>
             <div className="brand-subtitle">管理控制台</div>
           </div>
         </div>
@@ -2159,13 +2097,14 @@ export function App() {
               onClick={() => {
                 void navigate(item.id);
               }}
-              title={item.label}
+              title={item.id === "about" && hasUpdate ? `关于 · 发现新版本 ${update?.latestVersion ?? ""}` : item.label}
               type="button"
             >
               <span className="nav-icon">
                 <Icon className="h-4 w-4" aria-hidden="true" />
               </span>
               <span className="nav-label">{item.label}</span>
+              {item.id === "about" && hasUpdate ? <CircleArrowUp className="nav-update-badge" role="img" aria-label="有可用更新" /> : null}
             </button>
           );
           })}
@@ -2285,7 +2224,22 @@ export function App() {
               actions={actions}
             />
           ) : null}
-          {route === "about" ? <AboutScreen overview={overview} update={update} checkingUpdate={checkingUpdate} updateInstallProgress={updateInstallProgress} logs={logs} diagnostics={diagnostics} actions={actions} /> : null}
+          {route === "about" ? (
+            <AboutScreen
+              overview={overview}
+              update={update}
+              updatePhase={updatePhase}
+              updateCheckMessage={updateCheckMessage}
+              updateActionError={updateActionError}
+              updateDownloadProgress={updateDownloadProgress}
+              onCheckUpdate={checkUpdate}
+              onDownloadUpdate={downloadUpdate}
+              onInstallUpdate={installDownloadedUpdate}
+              logs={logs}
+              diagnostics={diagnostics}
+              actions={actions}
+            />
+          ) : null}
           {route === "settings" ? (
             <SettingsScreen settings={settings} theme={theme} form={settingsForm} onFormChange={setSettingsForm} actions={actions} />
           ) : null}
@@ -2522,8 +2476,6 @@ type Actions = {
   installEntrypoints: () => Promise<void>;
   uninstallEntrypoints: () => Promise<void>;
   repairShortcuts: () => Promise<void>;
-  checkUpdate: () => Promise<void>;
-  performUpdate: () => Promise<void>;
   saveSettings: () => Promise<void>;
   saveSettingsValue: (settings: BackendSettings, silent?: boolean) => Promise<void>;
   refreshSettings: (silent?: boolean) => Promise<BackendSettings | null>;
@@ -3506,29 +3458,55 @@ function MaintenanceScreen({
 function AboutScreen({
   overview,
   update,
-  checkingUpdate,
-  updateInstallProgress,
+  updatePhase,
+  updateCheckMessage,
+  updateActionError,
+  updateDownloadProgress,
+  onCheckUpdate,
+  onDownloadUpdate,
+  onInstallUpdate,
   logs,
   diagnostics,
   actions,
 }: {
   overview: OverviewResult | null;
   update: UpdateResult | null;
-  checkingUpdate: boolean;
-  updateInstallProgress: UpdateInstallProgress;
+  updatePhase: UpdatePhase | null;
+  updateCheckMessage: string;
+  updateActionError: string;
+  updateDownloadProgress: UpdateDownloadProgress | null;
+  onCheckUpdate: () => Promise<void>;
+  onDownloadUpdate: () => Promise<void> | undefined;
+  onInstallUpdate: () => Promise<void> | undefined;
   logs: LogsResult | null;
   diagnostics: DiagnosticsResult | null;
   actions: Actions;
 }) {
-  const displayProgress = updateInstallProgress.active ? updateInstallProgress.percent : (update?.progress ?? updateInstallProgress.percent);
-  const progressLabel = Math.round(displayProgress);
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const currentVersion = overview?.current_version ?? update?.currentVersion ?? "-";
+  const hasUpdate = update?.updateAvailable === true;
+  const checkingUpdate = updatePhase === "checking";
   return (
     <>
       <Panel>
         <CardHead title={`关于 ${BRAND.productName}`} detail="本地 Codex 增强、管理工具和安装包维护" />
         <CardContent>
           <div className="metric-list">
-            <Metric label={`${BRAND.productName} 版本`} value={overview?.current_version ?? update?.currentVersion ?? "-"} />
+            <div className="about-version-row">
+              <span>{`${BRAND.productName} 版本`}</span>
+              <strong>{currentVersion}</strong>
+              <Button
+                aria-haspopup={hasUpdate ? "dialog" : undefined}
+                disabled={checkingUpdate}
+                onClick={() => hasUpdate ? setUpdateDialogOpen(true) : void onCheckUpdate()}
+                size="sm"
+                variant="outline"
+              >
+                <RefreshCw className={`h-4 w-4 ${checkingUpdate ? "animate-spin" : ""}`} aria-hidden="true" />
+                {checkingUpdate ? "正在检查…" : hasUpdate ? "查看更新" : "检查更新"}
+              </Button>
+            </div>
+            {updateCheckMessage && !hasUpdate ? <p className="about-update-message" role="status">{updateCheckMessage}</p> : null}
             <Metric label="Codex 版本" value={overview?.codex_version ?? "未检测到"} />
             <Metric label="项目地址" value={BRAND.githubRepo} />
           </div>
@@ -3544,53 +3522,88 @@ function AboutScreen({
           </Toolbar>
         </CardContent>
       </Panel>
-      <Panel>
-        <CardHead title="GitHub Release 更新" detail={`当前版本 ${overview?.current_version ?? update?.currentVersion ?? "-"}`} />
-        <CardContent>
-          <div className="metric-list">
-            <Metric label="状态" value={update?.status ?? "not_checked"} />
-            <Metric label="最新版本" value={update?.latestVersion ?? "未检查"} />
-            <Metric label="资源" value={update?.assetName ?? "-"} />
-            <Metric label="进度" value={`${progressLabel}%`} />
-          </div>
-          <Textarea className="log-view" readOnly value={update?.releaseSummary || update?.message || "尚未检查 GitHub Release；更新会下载并启动安装包。"} />
-          <div className="provider-sync-progress" data-active={updateInstallProgress.active}>
-            <div className="provider-sync-progress-head">
-              <strong>{updateInstallProgress.active ? "正在下载更新" : "更新下载进度"}</strong>
-              <span>{progressLabel}%</span>
-            </div>
-            <div
-              aria-valuemax={100}
-              aria-valuemin={0}
-              aria-valuenow={progressLabel}
-              className="provider-sync-progress-bar"
-              role="progressbar"
-            >
-              <div className="provider-sync-progress-fill" style={{ width: `${displayProgress}%` }} />
-            </div>
-            <small>{updateInstallProgress.message}</small>
-          </div>
-          <Toolbar>
-            <Button disabled={checkingUpdate || updateInstallProgress.active} onClick={() => void actions.checkUpdate()}>
-              <RefreshCw className={`h-4 w-4 ${checkingUpdate ? "animate-spin" : ""}`} />
-              {checkingUpdate ? "正在检查…" : "检查更新"}
-            </Button>
-            <Button disabled={checkingUpdate || updateInstallProgress.active} variant="secondary" onClick={() => void actions.performUpdate()}>
-              {updateInstallProgress.active
-                ? updateInstallProgress.percent >= 100
-                  ? "正在启动安装程序…"
-                  : "正在下载…"
-                : update?.installedPath && update.readyToInstall
-                  ? "运行已下载安装包"
-                  : "下载并运行安装包"}
-            </Button>
-          </Toolbar>
-        </CardContent>
-      </Panel>
+      {updateDialogOpen && hasUpdate ? (
+        <UpdateDialog
+          currentVersion={currentVersion}
+          update={update}
+          phase={updatePhase}
+          error={updateActionError}
+          progress={updateDownloadProgress}
+          onClose={() => setUpdateDialogOpen(false)}
+          onDownload={onDownloadUpdate}
+          onInstall={onInstallUpdate}
+          onOpenRelease={() => void actions.openExternalUrl(`${BRAND.githubUrl}/releases/latest`)}
+        />
+      ) : null}
       <LogsPanel logs={logs} actions={actions} />
       <DiagnosticsPanel diagnostics={diagnostics} actions={actions} />
     </>
   );
+}
+
+function UpdateDialog({ currentVersion, update, phase, error, progress, onClose, onDownload, onInstall, onOpenRelease }: {
+  currentVersion: string;
+  update: UpdateResult;
+  phase: UpdatePhase | null;
+  error: string;
+  progress: UpdateDownloadProgress | null;
+  onClose: () => void;
+  onDownload: () => void;
+  onInstall: () => void;
+  onOpenRelease: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    dialogRef.current?.showModal();
+  }, []);
+  const downloading = phase === "downloading";
+  const installing = phase === "installing" || update.launched;
+  const canDownload = Boolean(update.assetName && update.assetUrl);
+  const ready = Boolean(update.installedPath && update.readyToInstall);
+  const total = progress?.totalBytes ?? 0;
+  const downloaded = progress?.downloadedBytes ?? 0;
+  const percent = total > 0 ? Math.min(100, Math.floor(downloaded * 100 / total)) : null;
+
+  return (
+    <dialog
+      aria-labelledby="update-dialog-title"
+      className="update-dialog"
+      onCancel={(event) => { if (phase === "installing") event.preventDefault(); }}
+      onClose={onClose}
+      ref={dialogRef}
+    >
+      <div className="update-dialog-content">
+        <h2 id="update-dialog-title">{`发现 ${BRAND.productName} 新版本`}</h2>
+        <p className="update-dialog-version">{currentVersion} <span aria-hidden="true">→</span> {update.latestVersion}</p>
+        <div aria-label="更新说明" className="update-release-notes" tabIndex={0}>{update.releaseSummary?.trim() || "此版本未提供更新说明。"}</div>
+        {downloading ? (
+          <div className="update-download-progress">
+            <div>{downloaded > 0 ? `已下载 ${formatUpdateBytes(downloaded)}${total > 0 ? ` / ${formatUpdateBytes(total)}` : ""}` : "正在连接下载服务器…"}{percent !== null ? ` · ${percent}%` : ""}</div>
+            <progress aria-label="安装包下载进度" max={100} value={percent ?? undefined} />
+          </div>
+        ) : null}
+        <p className="about-update-message" role="status">{
+          error || (update.launched ? update.message
+            : ready && !installing ? "已下载安装包，可以继续安装。"
+            : !canDownload ? "此版本暂无适用于当前系统和架构的安装包。" : "")
+        }</p>
+        <Toolbar>
+          <Button disabled={Boolean(installing)} variant="outline" onClick={() => dialogRef.current?.close()}>{downloading ? "后台下载" : "关闭"}</Button>
+          {canDownload ? (
+            <Button disabled={phase !== null || update.launched} onClick={ready ? onInstall : onDownload}>
+              {downloading ? "正在下载…" : installing ? "正在准备安装…" : ready ? "继续安装" : "下载安装包"}
+            </Button>
+          ) : <Button onClick={onOpenRelease}>查看发布页 <ExternalLink aria-hidden="true" /></Button>}
+        </Toolbar>
+      </div>
+    </dialog>
+  );
+}
+
+function formatUpdateBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
 }
 
 function SettingsScreen({
@@ -5115,7 +5128,7 @@ function routeSubtitle(route: Route) {
     userScripts: "安装、启停和调试实验脚本",
     zedRemote: "管理 Codex SSH 项目并加入 Zed workspace",
     maintenance: "入口安装、修复、Watcher 与手动启动",
-    about: "版本信息、项目链接、GitHub Release 更新、日志与诊断",
+    about: "版本信息、检查更新、项目链接、日志与诊断",
     settings: "主题、命令包装器和启动参数",
   };
   return subtitles[route];

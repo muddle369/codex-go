@@ -2004,13 +2004,19 @@ pub fn repair_backend() -> CommandResult<SettingsPayload> {
 pub async fn check_update() -> CommandResult<Value> {
     match codexx_core::update::check_for_update(codexx_core::version::VERSION).await {
         Ok(update) => {
-            let status = if update.update_available {
-                "ok"
+            let cached = if update.update_available {
+                update
+                    .latest_version
+                    .as_deref()
+                    .zip(update.asset_name.as_deref())
+                    .and_then(|(version, name)| {
+                        codexx_core::update::cached_update_installer(&update_root(), version, name)
+                    })
             } else {
-                "not_checked"
+                None
             };
             CommandResult {
-                status: status.to_string(),
+                status: "ok".to_string(),
                 message: if update.update_available {
                     "发现可用更新。".to_string()
                 } else {
@@ -2023,28 +2029,36 @@ pub async fn check_update() -> CommandResult<Value> {
                     "assetName": update.asset_name,
                     "assetUrl": update.asset_url,
                     "updateAvailable": update.update_available,
-                    "progress": 0
+                    "readyToInstall": cached.is_some(),
+                    "installedPath": cached.as_ref().map(|path| path.to_string_lossy())
                 }),
             }
         }
-        Err(error) => failed(
-            &format!("检查更新失败：{error}"),
-            json!({
-                "currentVersion": codexx_core::version::VERSION,
-                "latestVersion": Value::Null,
-                "releaseSummary": "",
-                "assetName": Value::Null,
-                "assetUrl": Value::Null,
-                "updateAvailable": false,
-                "progress": 0
-            }),
-        ),
+        Err(error) => {
+            let _ = codexx_core::diagnostic_log::append_diagnostic_log(
+                "update.check.failed",
+                json!({ "error": error.to_string() }),
+            );
+            failed(
+                "暂时无法检查更新，请检查网络后重试。",
+                json!({
+                    "currentVersion": codexx_core::version::VERSION,
+                    "latestVersion": Value::Null,
+                    "releaseSummary": "",
+                    "assetName": Value::Null,
+                    "assetUrl": Value::Null,
+                    "updateAvailable": false,
+                    "progress": 0
+                }),
+            )
+        }
     }
 }
 
 #[tauri::command]
 pub async fn download_update(
     release: Option<codexx_core::update::Release>,
+    on_progress: tauri::ipc::Channel<codexx_core::update::UpdateDownloadProgress>,
 ) -> CommandResult<Value> {
     let Some(release) = release else {
         return failed(
@@ -2055,8 +2069,21 @@ pub async fn download_update(
             }),
         );
     };
-    let download_dir = codexx_core::paths::default_app_state_dir().join("updates");
-    match codexx_core::update::download_update(&release, &download_dir).await {
+    let download_dir =
+        match codexx_core::update::update_download_directory(&update_root(), &release.version) {
+            Ok(path) => path,
+            Err(error) => {
+                return failed(
+                    &format!("无法保存安装包：{error}"),
+                    json!({"readyToInstall": false}),
+                );
+            }
+        };
+    match codexx_core::update::download_update_with_progress(&release, &download_dir, |progress| {
+        let _ = on_progress.send(progress);
+    })
+    .await
+    {
         Ok(result) => ok(
             "安装包已下载，确认退出相关程序后即可运行。",
             json!({
@@ -2069,7 +2096,7 @@ pub async fn download_update(
             }),
         ),
         Err(error) => failed(
-            &format!("安装更新失败：{error}"),
+            &format!("下载安装包失败：{error:#}"),
             json!({
                 "currentVersion": codexx_core::version::VERSION,
                 "latestVersion": release.version,
@@ -2080,6 +2107,10 @@ pub async fn download_update(
     }
 }
 
+fn update_root() -> PathBuf {
+    codexx_core::paths::default_app_state_dir().join("updates")
+}
+
 #[tauri::command]
 pub async fn apply_downloaded_update(
     app: tauri::AppHandle,
@@ -2087,7 +2118,7 @@ pub async fn apply_downloaded_update(
     force_codex_quit: Option<bool>,
     debug_port: Option<u16>,
 ) -> CommandResult<Value> {
-    let download_dir = codexx_core::paths::default_app_state_dir().join("updates");
+    let download_dir = update_root();
     let installer_path = match codexx_core::update::validate_downloaded_installer(
         Path::new(&installer_path),
         &download_dir,
@@ -4189,7 +4220,10 @@ mod tests {
 
     #[test]
     fn update_download_requires_release_payload() {
-        let result = tauri::async_runtime::block_on(download_update(None));
+        let result = tauri::async_runtime::block_on(download_update(
+            None,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        ));
 
         assert_eq!(result.status, "failed");
         assert!(result.message.contains("请先检查更新"));

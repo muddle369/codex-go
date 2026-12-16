@@ -1,20 +1,36 @@
 name: Release assets
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Release tag (for example v1.5.0); replaces its installers'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
+  verify-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify release tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY"
+
   windows-installer:
+    needs: verify-release
     runs-on: windows-latest
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ inputs.tag }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -50,8 +66,10 @@ jobs:
 
       - name: Build Windows installer
         shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          $version = "${{ github.event.release.tag_name }}".TrimStart("v", "V")
+          $version = $env:TAG.Substring(1)
           $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (-not (Test-Path $makensis)) {
             $makensis = "makensis"
@@ -63,11 +81,12 @@ jobs:
       - name: Upload Windows installer
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.release.tag_name }}
+          tag_name: ${{ inputs.tag }}
           files: dist/windows/*.exe
 
   macos-dmg:
     name: macOS DMG (${{ matrix.arch }})
+    needs: verify-release
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -83,7 +102,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: refs/tags/${{ inputs.tag }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -107,9 +126,10 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Build macOS DMG
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION#V}"
+          VERSION="${TAG#v}"
           BINARY_DIR="$PWD/target/${{ matrix.target }}/release" bash scripts/installer/macos/package-dmg.sh "$VERSION" "${{ matrix.arch }}"
 
       - name: Verify macOS bundle structure
@@ -129,7 +149,7 @@ jobs:
       - name: Upload macOS DMG
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.release.tag_name }}
+          tag_name: ${{ inputs.tag }}
           files: dist/macos/*.dmg
 
   latest-json:
@@ -143,7 +163,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
@@ -172,7 +192,7 @@ jobs:
       - name: Upload latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ inputs.tag }}
           REPO: ${{ github.repository }}
         shell: bash
         run: gh release upload "$TAG" latest.json --clobber --repo "$REPO"

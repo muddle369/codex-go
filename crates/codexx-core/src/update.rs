@@ -1,15 +1,17 @@
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 pub const DEFAULT_REPOSITORY: &str = "muddle369/codex-go";
 pub const DEFAULT_LATEST_JSON_URL: &str =
     "https://github.com/muddle369/codex-go/releases/latest/download/latest.json";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +50,33 @@ pub struct UpdateInstall {
 pub struct UpdateDownload {
     pub release: Release,
     pub installer_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+pub fn update_download_directory(root: &Path, version: &str) -> anyhow::Result<PathBuf> {
+    let segments = parse_version_tag(version)?;
+    Ok(root.join(
+        segments
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("."),
+    ))
+}
+
+pub fn cached_update_installer(root: &Path, version: &str, name: &str) -> Option<PathBuf> {
+    let path = update_download_directory(root, version)
+        .ok()?
+        .join(safe_asset_name(name).ok()?);
+    let path = validate_downloaded_installer(&path, root).ok()?;
+    let metadata = path.metadata().ok()?;
+    (metadata.is_file() && metadata.len() > 0).then_some(path)
 }
 
 pub fn parse_version_tag(value: &str) -> anyhow::Result<Vec<u64>> {
@@ -158,29 +187,20 @@ pub fn release_from_latest_json_payload(payload: &Value) -> anyhow::Result<Relea
 }
 
 pub fn select_update_asset(assets: &[(String, String)]) -> Option<ReleaseAsset> {
-    let named = assets
+    assets
         .iter()
-        .filter(|(name, url)| !name.trim().is_empty() && !url.trim().is_empty());
-    let mut best: Option<(u8, &str, &str)> = None;
-    for (name, url) in named {
-        let rank = platform_asset_rank(&name.to_ascii_lowercase());
-        if rank >= 2 {
-            continue;
-        }
-        if best.is_none_or(|(best_rank, _, _)| rank < best_rank) {
-            best = Some((rank, name.as_str(), url.as_str()));
-        }
-    }
-    best.map(|(_, name, url)| ReleaseAsset {
-        name: name.to_string(),
-        browser_download_url: url.to_string(),
-    })
+        .find(|(name, url)| !url.trim().is_empty() && is_platform_asset(&name.to_ascii_lowercase()))
+        .map(|(name, url)| ReleaseAsset {
+            name: name.clone(),
+            browser_download_url: url.clone(),
+        })
 }
 
 pub async fn fetch_latest_release(latest_json_url: &str) -> anyhow::Result<Release> {
     let client = update_http_client()?;
     let payload = client
         .get(latest_json_url)
+        .timeout(UPDATE_CHECK_TIMEOUT)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await?
@@ -228,10 +248,23 @@ pub async fn download_update(
     release: &Release,
     download_dir: &Path,
 ) -> anyhow::Result<UpdateDownload> {
+    download_update_with_progress(release, download_dir, |_| {}).await
+}
+
+pub async fn download_update_with_progress(
+    release: &Release,
+    download_dir: &Path,
+    mut on_progress: impl FnMut(UpdateDownloadProgress),
+) -> anyhow::Result<UpdateDownload> {
     let url = release
         .asset_url
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("没有可下载的 Release asset"))?;
+    let name = release
+        .asset_name
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("没有可下载的 Release asset"))?;
+    let installer_path = download_dir.join(safe_asset_name(name)?);
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "update.download.start",
         json!({
@@ -251,7 +284,7 @@ pub async fn download_update(
             return Err(anyhow::anyhow!("下载安装包失败：{error}"));
         }
     };
-    let response = match response.error_for_status() {
+    let mut response = match response.error_for_status() {
         Ok(response) => response,
         Err(error) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -261,47 +294,61 @@ pub async fn download_update(
             return Err(anyhow::anyhow!("下载安装包失败：{error}"));
         }
     };
-    let bytes = match response.bytes().await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "update.download.body_failed",
-                json!({ "version": release.version, "assetName": release.asset_name, "error": error.to_string() }),
-            );
-            return Err(anyhow::anyhow!("读取安装包失败：{error}"));
+    let total_bytes = response.content_length();
+    let mut downloaded_bytes = 0;
+    let result: anyhow::Result<()> = async {
+        tokio::fs::create_dir_all(download_dir).await?;
+        let (file, temporary_path) = tempfile::Builder::new()
+            .prefix(".codexgo-update-")
+            .suffix(".part")
+            .tempfile_in(download_dir)?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        on_progress(UpdateDownloadProgress {
+            downloaded_bytes,
+            total_bytes,
+        });
+        let mut last_progress = Instant::now();
+        while let Some(chunk) = response.chunk().await? {
+            file.write_all(&chunk).await?;
+            downloaded_bytes += chunk.len() as u64;
+            if last_progress.elapsed() >= Duration::from_millis(150) {
+                on_progress(UpdateDownloadProgress {
+                    downloaded_bytes,
+                    total_bytes,
+                });
+                last_progress = Instant::now();
+            }
         }
-    };
+        anyhow::ensure!(downloaded_bytes > 0, "安装包为空");
+        anyhow::ensure!(
+            total_bytes.is_none_or(|total| total == downloaded_bytes),
+            "安装包下载不完整"
+        );
+        file.flush().await?;
+        drop(file);
+        temporary_path.persist(&installer_path)?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "update.download.failed",
+            json!({ "version": release.version, "assetName": release.asset_name, "bytes": downloaded_bytes, "error": format!("{error:#}") }),
+        );
+        return Err(error.context("下载或保存安装包失败"));
+    }
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes,
+        total_bytes,
+    });
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "update.download.completed",
         json!({
             "version": release.version,
             "assetName": release.asset_name,
-            "bytes": bytes.len(),
-        }),
-    );
-    let installer_path = match download_asset_to(release, &bytes, download_dir) {
-        Ok(path) => path,
-        Err(error) => {
-            let _ = crate::diagnostic_log::append_diagnostic_log(
-                "update.write.failed",
-                json!({
-                    "version": release.version,
-                    "assetName": release.asset_name,
-                    "downloadDir": download_dir.to_string_lossy(),
-                    "bytes": bytes.len(),
-                    "error": error.to_string(),
-                }),
-            );
-            return Err(error);
-        }
-    };
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        "update.write.completed",
-        json!({
-            "version": release.version,
-            "assetName": release.asset_name,
+            "bytes": downloaded_bytes,
             "installerPath": installer_path.to_string_lossy(),
-            "bytes": bytes.len(),
         }),
     );
     Ok(UpdateDownload {
@@ -352,46 +399,23 @@ pub fn safe_asset_name(name: &str) -> anyhow::Result<String> {
     Ok(file_name.to_string())
 }
 
-fn platform_asset_rank(name: &str) -> u8 {
-    // 0 = current OS and native architecture, 1 = current OS with another architecture, 2 = unsupported.
+fn is_platform_asset(name: &str) -> bool {
     if cfg!(target_os = "macos") {
-        if !is_macos_installer_asset(name) {
-            return 2;
-        }
-        return if is_macos_native_arch_asset(name) {
-            0
-        } else {
-            1
-        };
+        return is_macos_installer_asset(name) && is_native_arch_asset(name);
     }
-    if cfg!(windows) && is_windows_installer_asset(name) {
-        return 0;
-    }
-    2
+    cfg!(windows) && is_windows_installer_asset(name) && is_native_arch_asset(name)
 }
 
-fn is_macos_native_arch_asset(name: &str) -> bool {
-    let native_arch_token = match std::env::consts::ARCH {
+fn is_native_arch_asset(name: &str) -> bool {
+    let native_arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
-        _ => return true,
+        "x86" => "x86",
+        _ => return false,
     };
-    if name.contains(&format!("-{native_arch_token}."))
-        || name.contains(&format!("_{native_arch_token}."))
-    {
-        return true;
-    }
-    let other_arch_token = if native_arch_token == "x64" {
-        "arm64"
-    } else {
-        "x64"
-    };
-    if name.contains(&format!("-{other_arch_token}."))
-        || name.contains(&format!("_{other_arch_token}."))
-    {
-        return false;
-    }
-    true
+    name.split(['-', '_', '.'])
+        .find(|part| matches!(*part, "arm64" | "x64" | "x86"))
+        .is_none_or(|arch| arch == native_arch)
 }
 
 fn is_windows_installer_asset(name: &str) -> bool {
@@ -450,6 +474,9 @@ pub fn validate_downloaded_installer(path: &Path, download_dir: &Path) -> anyhow
     }
     if cfg!(target_os = "macos") && !is_macos_installer_asset(&name) {
         anyhow::bail!("当前文件不是受支持的 macOS DMG");
+    }
+    if cfg!(any(windows, target_os = "macos")) && !is_native_arch_asset(&name) {
+        anyhow::bail!("安装包与当前架构不匹配");
     }
     Ok(path)
 }

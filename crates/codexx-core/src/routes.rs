@@ -181,6 +181,10 @@ pub async fn handle_bridge_request(
         "/backend/status" => ctx.runtime.backend_status().await,
         "/backend/repair" => ctx.runtime.repair_backend().await,
         "/codex-model-catalog" | "/codex-config-model" => ctx.runtime.codex_model_catalog().await,
+        "/codex-model-health" => match ctx.settings.get_settings().await {
+            Ok(settings) => crate::model_catalog::read_quick_model_health(&settings).await,
+            Err(error) => Err(error),
+        },
         "/diagnostics/log" => diagnostic_log_value(payload.clone()),
         "/zed-remote/status" => ctx.runtime.zed_remote_status().await,
         "/zed-remote/resolve-host" => ctx.runtime.resolve_zed_remote_host(payload.clone()).await,

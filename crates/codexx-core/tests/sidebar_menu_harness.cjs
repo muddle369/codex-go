@@ -32,15 +32,40 @@ const trigger = {
   setAttribute(name, value) { this.attributes[name] = value; },
 };
 const line = { dataset: { status: "checking" }, offsetWidth: 24, title: "" };
+function classList(initial = []) {
+  const names = new Set(initial);
+  return {
+    add(name) { names.add(name); },
+    remove(name) { names.delete(name); },
+    contains(name) { return names.has(name); },
+    toggle(name, force) {
+      const enabled = force === undefined ? !names.has(name) : force;
+      if (enabled) names.add(name);
+      else names.delete(name);
+      return enabled;
+    },
+  };
+}
+const body = {
+  children: [],
+  appendChild(node) {
+    node.parentElement?.children?.splice(node.parentElement.children.indexOf(node), 1);
+    this.children.push(node);
+    node.parentElement = this;
+  },
+};
 const menu = {
   hidden: false,
   dataset: {},
+  classList: classList(["codex-plus-sidebar-menu"]),
+  parentElement: body,
   style: {
     setProperty: (name, value) => properties.set(name, value),
     getPropertyValue: (name) => properties.get(name) || "",
   },
   getBoundingClientRect: () => rectangle(0, 0, 36, 44),
 };
+body.children.push(menu);
 const upperControls = {
   children: [],
   getBoundingClientRect: () => rectangle(6, 50, 40, 859),
@@ -56,7 +81,31 @@ const rail = {
   getBoundingClientRect: () => rectangle(0, 44, 52, 955),
 };
 let railVisible = true;
-let sidebar = null;
+let toolbarWidth = 64;
+const profileButton = {
+  parentElement: null,
+  getBoundingClientRect: () => rectangle(12, 920, 24, 24),
+  getAttribute: (name) => name === "aria-label" ? "打开个人资料菜单" : null,
+};
+const toolbar = {
+  className: "h-toolbar",
+  children: [profileButton],
+  get lastElementChild() { return this.children.at(-1) || null; },
+  getBoundingClientRect: () => rectangle(8, 915, toolbarWidth, 36),
+  appendChild(node) {
+    if (node.parentElement?.children) {
+      const index = node.parentElement.children.indexOf(node);
+      if (index >= 0) node.parentElement.children.splice(index, 1);
+    }
+    this.children.push(node);
+    node.parentElement = this;
+  },
+};
+profileButton.parentElement = toolbar;
+const sidebar = {
+  getBoundingClientRect: () => rectangle(0, 44, 300, 956),
+  querySelectorAll: () => [profileButton],
+};
 const sendButton = {
   hidden: false,
   disabled: true,
@@ -80,6 +129,7 @@ const context = vm.createContext({
   HTMLElement: Object,
   getComputedStyle: () => ({ display: "flex", visibility: "visible" }),
   document: {
+    body,
     querySelector: (selector) => selector === '[data-app-navigation-rail="true"]'
       ? railVisible ? rail : null
       : sidebar,
@@ -140,21 +190,42 @@ hiddenStopButton.getClientRects = () => [{}];
 assert.equal(context.codexPlusComposerWorkStatus(), "working");
 
 railVisible = false;
+toolbarWidth = 64;
+assert.equal(context.codexPlusSidebarAnchor().mode, "collapsed");
 context.positionCodexPlusSidebarMenu();
 assert.equal(menu.hidden, true);
+
+toolbarWidth = 290;
+assert.equal(context.codexPlusSidebarAnchor().mode, "toolbar");
+context.positionCodexPlusSidebarMenu();
+assert.equal(menu.hidden, false);
+assert.equal(menu.parentElement, toolbar);
+assert.equal(menu.classList.contains("codex-plus-sidebar-inline-menu"), true);
+
+const downloadButton = { parentElement: toolbar };
+toolbar.children.push(downloadButton);
+context.positionCodexPlusSidebarMenu();
+assert.equal(toolbar.lastElementChild, menu);
+
 railVisible = true;
+context.positionCodexPlusSidebarMenu();
+assert.equal(menu.parentElement, body);
+assert.equal(menu.classList.contains("codex-plus-sidebar-inline-menu"), false);
+
+railVisible = false;
+toolbarWidth = 64;
+context.positionCodexPlusSidebarMenu();
+assert.equal(menu.hidden, true);
+toolbarWidth = 290;
 context.positionCodexPlusSidebarMenu();
 assert.equal(menu.hidden, false);
 
-railVisible = false;
-const settingsButton = {
-  getBoundingClientRect: () => rectangle(8, 516, 36, 36),
-  getAttribute: () => "打开设置",
+const noSidebarDocument = {
+  querySelector: () => null,
 };
-sidebar = {
-  getBoundingClientRect: () => rectangle(0, 44, 52, 556),
-  querySelectorAll: () => [settingsButton],
-};
-assert.equal(context.codexPlusSidebarAnchor().anchor, settingsButton);
+const previousDocument = context.document;
+context.document = noSidebarDocument;
+assert.equal(context.codexPlusSidebarAnchor(), null);
+context.document = previousDocument;
 
-console.log("Sidebar positioning, version refresh, and status transitions passed.");
+console.log("Sidebar layouts, dynamic toolbar items, and status transitions passed.");

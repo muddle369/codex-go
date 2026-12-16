@@ -9,7 +9,7 @@ use codexx_core::routes::{
     BridgeContext, BridgeDataService, BridgeRuntimeService, BridgeSettingsService,
     CoreRuntimeService, handle_bridge_request,
 };
-use codexx_core::settings::BackendSettings;
+use codexx_core::settings::{BackendSettings, RelayProfile};
 use codexx_core::status::StatusStore;
 use codexx_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
@@ -97,6 +97,40 @@ async fn bridge_routes_cover_all_current_paths() {
         assert_ne!(
             result["message"], "Unknown bridge path",
             "{path} should be routed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_health_requires_the_enabled_builtin_relay() {
+    let official = codexx_core::brand::OFFICIAL_RELAY_BASE_URL;
+    for (enabled, id, base_url) in [
+        (true, "custom", official),
+        (true, "codexx-quick", "https://example.invalid/v1"),
+        (false, "codexx-quick", official),
+    ] {
+        let settings = BackendSettings {
+            relay_profiles_enabled: enabled,
+            active_relay_id: id.to_string(),
+            relay_profiles: vec![RelayProfile {
+                id: id.to_string(),
+                base_url: base_url.to_string(),
+                ..RelayProfile::default()
+            }],
+            ..BackendSettings::default()
+        };
+        let ctx = BridgeContext::new(
+            Arc::new(FakeSettings {
+                settings: Mutex::new(settings),
+                ..FakeSettings::default()
+            }),
+            Arc::new(FakeRuntime::default()),
+            Arc::new(FakeData::default()),
+        );
+
+        assert_eq!(
+            handle_bridge_request(ctx, "/codex-model-health", json!({})).await,
+            json!({"status": "disabled"})
         );
     }
 }

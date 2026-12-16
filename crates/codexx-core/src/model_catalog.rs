@@ -34,6 +34,37 @@ struct CodexConfig {
     model_providers: HashMap<String, HashMap<String, String>>,
 }
 
+pub(crate) async fn read_quick_model_health(
+    settings: &crate::settings::BackendSettings,
+) -> anyhow::Result<Value> {
+    let profile = settings.active_relay_profile();
+    if !settings.relay_profiles_enabled
+        || profile.id != "codexx-quick"
+        || profile.base_url.trim().trim_end_matches('/') != crate::brand::OFFICIAL_RELAY_BASE_URL
+    {
+        return Ok(json!({"status": "disabled"}));
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()?;
+    let response = client
+        .get(format!("{}/api/perf-metrics/summary", crate::brand::OFFICIAL_RELAY_URL))
+        .query(&[("hours", 24)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let data = response.get("data").unwrap_or(&response);
+    anyhow::ensure!(
+        response.get("success").and_then(Value::as_bool) != Some(false)
+            && data.get("models").is_some_and(Value::is_array),
+        "Invalid model health response"
+    );
+    Ok(json!({"status": "ok", "data": data}))
+}
+
 pub async fn read_codex_model_catalog() -> Value {
     let home = codex_home_dir();
     let settings_path = crate::paths::default_settings_path();
