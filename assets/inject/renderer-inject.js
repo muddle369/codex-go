@@ -5994,12 +5994,12 @@
     let aggregate = true;
     const style = document.createElement("style");
     style.textContent = `
-      [data-codex-go-picker]:has([data-model-picker-view="advanced"]) { width:clamp(288.4px,var(--cg-picker-width,304px),453.2px)!important }
-      [data-codex-go-picker] [data-model-picker-view="advanced"]:has(.codex-go-picker) { height:min(384px,var(--app-menu-max-height,384px))!important }
-      [data-codex-go-picker] [class*="ModelListMotion"]:has(.codex-go-picker),[data-codex-go-picker-list] { max-height:min(380px,calc(var(--app-menu-max-height,384px) - 4px))!important }
+      [data-codex-go-picker]:has([data-model-picker-view="advanced"]) { width:clamp(288.4px,var(--cg-picker-width,304px),477px)!important }
+      [data-codex-go-picker] [data-model-picker-view="advanced"]:has(.codex-go-picker) { height:min(399px,calc(var(--app-menu-max-height,384px) + 15px))!important }
+      [data-codex-go-picker] [class*="ModelListMotion"]:has(.codex-go-picker),[data-codex-go-picker-list] { max-height:min(395px,calc(var(--app-menu-max-height,384px) + 11px))!important }
       [data-codex-go-picker-list] { display:flex!important;flex-direction:column;overflow:hidden!important }
       [data-codex-go-picker-list]>[role="menuitemradio"] { display:none!important }
-      .codex-go-picker { box-sizing:border-box;display:flex;flex-direction:column;height:min(350px,calc(var(--app-menu-max-height,384px) - 34px));min-height:0;gap:5px;padding:2px 6px;color:inherit;font-size:12px;line-height:1.3;--cg-empty:#8d94a1;--cg-low:#e56866;--cg-medium:#e8a631;--cg-high:#28a578 }
+      .codex-go-picker { box-sizing:border-box;display:flex;flex-direction:column;height:min(365px,calc(var(--app-menu-max-height,384px) - 19px));min-height:0;gap:5px;padding:2px 6px;color:inherit;font-size:12px;line-height:1.3;--cg-empty:#8d94a1;--cg-low:#e56866;--cg-medium:#e8a631;--cg-high:#28a578 }
       .codex-go-picker button,.codex-go-picker input { font:inherit;color:inherit }
       .codex-go-picker button { margin:0;border:0;background:transparent;cursor:pointer }
       .codex-go-picker button:focus-visible,.codex-go-picker input:focus-visible { outline:1px solid #7775e8;outline-offset:-1px }
@@ -6014,6 +6014,7 @@
       .codex-go-picker-columns { display:grid;grid-template-columns:minmax(50px,var(--cg-family)) minmax(63px,var(--cg-series)) minmax(0,1fr);border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:8px;flex:1;min-height:0;overflow:hidden }
       .codex-go-picker-columns[data-flat] { grid-template-columns:minmax(0,1fr) }
       .codex-go-picker-column { min-width:0;overflow:auto;overscroll-behavior:contain;padding:3px;scrollbar-width:thin }
+      .codex-go-picker-columns:not([data-flat])>.codex-go-picker-column:nth-child(2),.codex-go-picker-columns:not([data-flat])>.codex-go-picker-column:nth-child(3) { scrollbar-gutter:stable }
       .codex-go-picker-column+.codex-go-picker-column { border-left:1px solid color-mix(in srgb,currentColor 11%,transparent) }
       .codex-go-picker .codex-go-picker-row { box-sizing:border-box;width:100%;min-height:29px;display:flex;align-items:center;gap:4px;padding:3px 4px;border-radius:5px;text-align:left;white-space:nowrap }
       .codex-go-picker .codex-go-picker-row:hover { background:color-mix(in srgb,currentColor 7%,transparent) }
@@ -6124,11 +6125,12 @@
         const variants = members.filter((model) => model.series === chosen);
         const first = width(showFamilies, 60, 100, 28);
         const second = width(series.map(([, label]) => label), 85, 223, 29);
-        const third = width(variants.map(({ variant, name }) => variant || name), 110, 226, 90);
-        const total = grouped ? first + second + third + 23 : width(matches.map(({ name }) => name), 288.4, 453.2, quick ? 112 : 54);
+        const third = width(variants.map(({ variant, name }) => variant || name), 122, 238, 90);
+        const reservedSecond = second + 12;
+        const total = grouped ? first + reservedSecond + third + 23 : width(matches.map(({ name }) => name), 288.4, 477, quick ? 112 : 54);
         menu.style.setProperty("--cg-picker-width", `${total}px`);
         columns.style.setProperty("--cg-family", `${first}px`);
-        columns.style.setProperty("--cg-series", `${Math.min(second, 453.2 - first - 128)}px`);
+        columns.style.setProperty("--cg-series", `${Math.min(reservedSecond, 477 - first - 140)}px`);
         columns.toggleAttribute("data-flat", !grouped);
         toggle.setAttribute("aria-checked", String(aggregate));
         function column(label) {
