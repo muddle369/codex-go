@@ -2884,6 +2884,67 @@ experimental_bearer_token = "sk-from-config"
 }
 
 #[test]
+fn apply_saved_scd_ai_mixed_profile_installs_catalog_and_keeps_official_login() {
+    let home = tempfile::tempdir().unwrap();
+    let auth_path = home.path().join("auth.json");
+    let official_auth = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official"}}"#;
+    std::fs::write(&auth_path, official_auth).unwrap();
+
+    let profile = RelayProfile {
+        id: "codexx-quick".to_string(),
+        relay_mode: RelayMode::Official,
+        official_mix_api_key: true,
+        auth_contents: "{}".to_string(),
+        model_list: "gpt-5.4\nclaude-sonnet".to_string(),
+        config_contents: format!(
+            r#"model_provider = "custom"
+openai_base_url = "{}"
+
+[model_providers.custom]
+requires_openai_auth = true
+base_url = "{}"
+experimental_bearer_token = "fixture-relay-key"
+"#,
+            codexx_core::protocol_proxy::local_responses_proxy_base_url(
+                codexx_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT,
+            ),
+            codexx_core::brand::OFFICIAL_RELAY_BASE_URL
+        ),
+        ..RelayProfile::default()
+    };
+
+    let applied = apply_relay_profile_to_home_with_switch_rules(home.path(), &profile, "").unwrap();
+    let status = codexx_core::relay_config::relay_config_status_from_home(home.path());
+    assert!(applied.configured && status.configured && status.requires_openai_auth);
+    assert!(!status.has_bearer_token);
+    let config = std::fs::read_to_string(home.path().join("config.toml")).unwrap();
+    let config = config.parse::<toml_edit::DocumentMut>().unwrap();
+    assert!(config.get("openai_base_url").is_none());
+    assert_eq!(config["model_provider"].as_str(), Some("codexgo-mixed"));
+    assert_eq!(
+        config["model_providers"]["codexgo-mixed"]["base_url"].as_str(),
+        Some("http://127.0.0.1:58321/codexgo-mixed/v1")
+    );
+    assert_eq!(
+        config["model_providers"]["custom"]["base_url"].as_str(),
+        Some("http://127.0.0.1:58321/codexgo-mixed/v1/legacy-api")
+    );
+    assert!(!config.to_string().contains("fixture-relay-key"));
+    assert_eq!(config["model"].as_str(), Some("codexgo-scd-ai/gpt-5.4"));
+    let catalog = std::fs::read_to_string(config["model_catalog_json"].as_str().unwrap()).unwrap();
+    assert!(catalog.contains("codexgo-official/gpt-5.4"));
+    assert!(catalog.contains("codexgo-scd-ai/gpt-5.4"));
+    let saved_auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(auth_path).unwrap()).unwrap();
+    assert_eq!(saved_auth, serde_json::from_str::<serde_json::Value>(official_auth).unwrap());
+    let mut saved = profile.clone();
+    let mut common = String::new();
+    backfill_relay_profile_from_home_with_common(home.path(), &mut saved, &mut common).unwrap();
+    assert_eq!(saved.config_contents, profile.config_contents);
+    assert_eq!(saved.auth_contents, profile.auth_contents);
+}
+
+#[test]
 fn strip_common_config_with_duplicate_context_tables_preserves_provider_config() {
     let config = r#"model = "gpt-5.5"
 model_provider = "custom"

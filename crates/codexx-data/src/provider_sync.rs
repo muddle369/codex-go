@@ -133,6 +133,21 @@ pub fn run_provider_sync_with_target(
     codex_home: Option<&Path>,
     explicit_target_provider: Option<&str>,
 ) -> ProviderSyncResult {
+    run_provider_sync_with_policy(codex_home, explicit_target_provider, false)
+}
+
+pub fn run_provider_sync_within_channel(
+    codex_home: Option<&Path>,
+    explicit_target_provider: Option<&str>,
+) -> ProviderSyncResult {
+    run_provider_sync_with_policy(codex_home, explicit_target_provider, true)
+}
+
+fn run_provider_sync_with_policy(
+    codex_home: Option<&Path>,
+    explicit_target_provider: Option<&str>,
+    preserve_channels: bool,
+) -> ProviderSyncResult {
     let home = codex_home
         .map(Path::to_path_buf)
         .unwrap_or_else(default_codex_home_dir);
@@ -172,7 +187,7 @@ pub fn run_provider_sync_with_target(
         );
     }
     let sync_result = (|| -> anyhow::Result<ProviderSyncResult> {
-        let collected = collect_session_changes(&home, &target_provider)?;
+        let collected = collect_session_changes(&home, &target_provider, preserve_channels)?;
         let encrypted_content_warning =
             build_encrypted_content_warning(&collected.encrypted_content_counts, &target_provider);
         let rewrite_changes = collected
@@ -199,6 +214,7 @@ pub fn run_provider_sync_with_target(
         let sqlite_update_count = count_sqlite_updates_for_paths(
             &sqlite_paths,
             &target_provider,
+            preserve_channels,
             &thread_ids_with_user_events,
             &cwd_by_thread_id,
         )?;
@@ -248,6 +264,7 @@ pub fn run_provider_sync_with_target(
             let sqlite_updates = apply_sqlite_update_for_paths(
                 &sqlite_paths,
                 &target_provider,
+                preserve_channels,
                 &thread_ids_with_user_events,
                 &cwd_by_thread_id,
             )?;
@@ -529,7 +546,7 @@ fn release_lock(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn collect_session_changes(home: &Path, target_provider: &str) -> anyhow::Result<SessionChanges> {
+fn collect_session_changes(home: &Path, target_provider: &str, preserve_channels: bool) -> anyhow::Result<SessionChanges> {
     let mut collected = SessionChanges::default();
     for path in rollout_files(home)? {
         let text = match fs::read_to_string(&path) {
@@ -540,7 +557,7 @@ fn collect_session_changes(home: &Path, target_provider: &str) -> anyhow::Result
             }
             Err(error) => return Err(error.into()),
         };
-        let rewrite = rewrite_rollout_session_meta_providers(&text, target_provider)?;
+        let rewrite = rewrite_rollout_session_meta_providers(&text, target_provider, preserve_channels)?;
         if rewrite.session_meta_count == 0 {
             continue;
         }
@@ -572,6 +589,7 @@ fn collect_session_changes(home: &Path, target_provider: &str) -> anyhow::Result
 fn rewrite_rollout_session_meta_providers(
     text: &str,
     target_provider: &str,
+    preserve_channels: bool,
 ) -> anyhow::Result<RolloutRewrite> {
     let mut rewrite = RolloutRewrite::default();
     for segment in text.split_inclusive('\n') {
@@ -605,9 +623,12 @@ fn rewrite_rollout_session_meta_providers(
                         .and_then(Value::as_str)
                         .unwrap_or("(missing)")
                         .to_string();
-                    rewrite.providers.push(provider);
-                    if payload.get("model_provider").and_then(Value::as_str)
-                        != Some(target_provider)
+                    let can_rewrite = !preserve_channels
+                        || (is_third_party_provider(target_provider) && is_third_party_provider(&provider));
+                    if can_rewrite {
+                        rewrite.providers.push(provider);
+                    }
+                    if can_rewrite && payload.get("model_provider").and_then(Value::as_str) != Some(target_provider)
                     {
                         payload.insert("model_provider".to_string(), json!(target_provider));
                         next_line = serde_json::to_string(&record)?;
@@ -966,9 +987,14 @@ fn sqlite_provider_ids(path: &Path) -> anyhow::Result<Vec<String>> {
     Ok(sorted_provider_ids(ids))
 }
 
+fn is_third_party_provider(provider: &str) -> bool {
+    !matches!(provider, "" | "(missing)" | "openai" | "codexgo-mixed")
+}
+
 fn count_sqlite_updates(
     path: &Path,
     target_provider: &str,
+    preserve_channels: bool,
     user_event_thread_ids: &HashSet<String>,
     cwd_by_thread_id: &HashMap<String, String>,
 ) -> anyhow::Result<usize> {
@@ -981,8 +1007,9 @@ fn count_sqlite_updates(
         return Ok(0);
     }
     let mut total: usize = db.query_row(
-        "SELECT COUNT(*) FROM threads WHERE COALESCE(model_provider, '') <> ?1",
-        [target_provider],
+        "SELECT COUNT(*) FROM threads WHERE COALESCE(model_provider, '') <> ?1
+         AND (?2 OR (?3 AND COALESCE(model_provider, '') NOT IN ('', '(missing)', 'openai', 'codexgo-mixed')))",
+        (target_provider, !preserve_channels, is_third_party_provider(target_provider)),
         |row| row.get::<_, i64>(0),
     )? as usize;
     if columns.contains("has_user_event") {
@@ -1009,6 +1036,7 @@ fn count_sqlite_updates(
 fn count_sqlite_updates_for_paths(
     paths: &[PathBuf],
     target_provider: &str,
+    preserve_channels: bool,
     user_event_thread_ids: &HashSet<String>,
     cwd_by_thread_id: &HashMap<String, String>,
 ) -> anyhow::Result<usize> {
@@ -1017,6 +1045,7 @@ fn count_sqlite_updates_for_paths(
         total += count_sqlite_updates(
             path,
             target_provider,
+            preserve_channels,
             user_event_thread_ids,
             cwd_by_thread_id,
         )?;
@@ -1027,6 +1056,7 @@ fn count_sqlite_updates_for_paths(
 fn apply_sqlite_update(
     path: &Path,
     target_provider: &str,
+    preserve_channels: bool,
     user_event_thread_ids: &HashSet<String>,
     cwd_by_thread_id: &HashMap<String, String>,
 ) -> anyhow::Result<SqliteUpdateCounts> {
@@ -1041,8 +1071,9 @@ fn apply_sqlite_update(
     let tx = db.transaction()?;
     let mut counts = SqliteUpdateCounts::default();
     counts.provider_rows = tx.execute(
-        "UPDATE threads SET model_provider = ?1 WHERE COALESCE(model_provider, '') <> ?1",
-        [target_provider],
+        "UPDATE threads SET model_provider = ?1 WHERE COALESCE(model_provider, '') <> ?1
+         AND (?2 OR (?3 AND COALESCE(model_provider, '') NOT IN ('', '(missing)', 'openai', 'codexgo-mixed')))",
+        (target_provider, !preserve_channels, is_third_party_provider(target_provider)),
     )?;
     if columns.contains("has_user_event") {
         for thread_id in user_event_thread_ids {
@@ -1067,6 +1098,7 @@ fn apply_sqlite_update(
 fn apply_sqlite_update_for_paths(
     paths: &[PathBuf],
     target_provider: &str,
+    preserve_channels: bool,
     user_event_thread_ids: &HashSet<String>,
     cwd_by_thread_id: &HashMap<String, String>,
 ) -> anyhow::Result<SqliteUpdateCounts> {
@@ -1075,6 +1107,7 @@ fn apply_sqlite_update_for_paths(
         total.add(apply_sqlite_update(
             path,
             target_provider,
+            preserve_channels,
             user_event_thread_ids,
             cwd_by_thread_id,
         )?);

@@ -247,6 +247,7 @@ const PROTOCOL_PROXY_BASE_URL = "http://127.0.0.1:58321/v1";
 const CHAT_UPSTREAM_BASE_URL_KEY = "codex_plus_chat_base_url";
 const SCRIPT_MARKET_REPOSITORY_URL = "https://github.com/muddle369/codex-go";
 const QUICK_PROFILE_ID = "codexx-quick";
+const MIXED_API_QUOTA_WARNING = "ChatGPT 官方额度用尽时，Codex 可能禁用发送按钮，即使选中 SCD_Ai 模型也无法发送。如需继续使用 SCD_Ai，请切换为「纯 API 模式」。";
 const AUTO_LAUNCH_SECONDS = 10;
 
 const emptyContextSelection = (): RelayContextSelection => ({
@@ -1118,7 +1119,6 @@ export function App() {
     const place = platformKind === "macos" ? "菜单栏" : platformKind === "windows" ? "托盘" : "后台";
     const reopen = platformKind === "macos" ? "点击菜单栏图标可重新打开。" : platformKind === "windows" ? "点击托盘图标可重新打开。" : `重新打开 ${BRAND.productName} 可继续管理。`;
     showNotice("Codex 已启动", `${BRAND.productName} 将隐藏到${place}，${reopen}`, "ok");
-    launchInProgressRef.current = false;
     window.setTimeout(() => {
       setRoute("overview");
       void call<CommandResult<Record<string, unknown>>>("hide_main_window").catch((error) => {
@@ -1128,25 +1128,25 @@ export function App() {
   };
 
   const startCodexFromPanel = async () => {
+    if (launchInProgressRef.current) return;
     launchInProgressRef.current = true;
+    autoLaunchSuppressedRef.current = true;
     setAutoLaunchSeconds(null);
-    const prepared = await prepareLaunchPanelProfile();
-    if (!prepared) {
+    try {
+      if (!await prepareLaunchPanelProfile()) return;
+      const result = await launchCommand("launch_codex_plus");
+      if (!result) return;
+      if (isSuccessStatus(result.status)) {
+        hideWindowAfterLaunch();
+        return;
+      }
+      showNotice("启动 Codex", result.message, result.status);
+      await refreshOverview(true);
+    } catch (error) {
+      showNotice("启动 Codex", stringifyError(error), "failed");
+    } finally {
       launchInProgressRef.current = false;
-      return;
     }
-    const result = await launchCommand("launch_codex_plus");
-    if (!result) {
-      launchInProgressRef.current = false;
-      return;
-    }
-    if (isSuccessStatus(result.status)) {
-      hideWindowAfterLaunch();
-      return;
-    }
-    launchInProgressRef.current = false;
-    showNotice("启动 Codex", result.message, result.status);
-    await refreshOverview(true);
   };
 
   const handleRelaySwitchPayload = async (result: RelaySwitchResult) => {
@@ -1172,13 +1172,26 @@ export function App() {
     }
   };
 
-  const quickConfigureFromPanel = async (launchAfterSave = false, tokenValue = quickToken) => {
-    setAutoLaunchSeconds(null);
-    const token = tokenValue.trim();
+  const selectQuickMode = (mode: QuickConfigMode) => {
+    if (launchInProgressRef.current || mode === quickMode) return;
+    if (mode === "mixedApi") {
+      autoLaunchSuppressedRef.current = true;
+      setAutoLaunchSeconds(null);
+    }
+    setQuickMode(mode);
+  };
+
+  const quickConfigureFromPanel = async (token: string) => {
     if (!token) {
-      showNotice("一键配置", "请输入令牌后再保存。", "failed");
+      showNotice("一键配置", "请输入令牌后再启动。", "failed");
       return false;
     }
+    if (quickMode === "mixedApi" && !await confirm(MIXED_API_QUOTA_WARNING, {
+      title: "确认以混合 API 模式启动",
+      kind: "warning",
+      okLabel: "确认启动",
+      cancelLabel: "取消",
+    })) return false;
     setQuickConfigBusy(true);
     try {
       const result = await run(() => call<RelaySwitchResult>("quick_configure_token", {
@@ -1187,16 +1200,7 @@ export function App() {
       if (!result) return false;
       await handleRelaySwitchPayload(result);
       showNotice("一键配置", result.message, result.status);
-      if (!isSuccessStatus(result.status)) return false;
-      if (launchAfterSave) {
-        const launchResult = await launchCommand("launch_codex_plus");
-        if (launchResult && isSuccessStatus(launchResult.status)) {
-          hideWindowAfterLaunch();
-        } else if (launchResult) {
-          showNotice("启动 Codex", launchResult.message, launchResult.status);
-        }
-      }
-      return true;
+      return isSuccessStatus(result.status);
     } finally {
       setQuickConfigBusy(false);
     }
@@ -1207,15 +1211,10 @@ export function App() {
     const selectedProfile = settingsForm.relayProfiles.find((profile) => profile.id === profileId);
     const isQuickProfile = profileId === QUICK_PROFILE_ID || (hasOnlyDefaultRelayProfile(settingsForm) && profileId === "");
     if (isQuickProfile) {
-      const token = quickToken.trim() || quickProfileToken(selectedProfile);
-      if (!token.trim()) {
-        showNotice("一键配置", "请输入令牌后再启动。", "failed");
-        return false;
-      }
-      return quickConfigureFromPanel(false, token);
+      return quickConfigureFromPanel(quickToken.trim() || quickProfileToken(selectedProfile).trim());
     }
     if (quickToken.trim()) {
-      return quickConfigureFromPanel(false);
+      return quickConfigureFromPanel(quickToken.trim());
     }
     if (!profileId) return startup?.setupCompleted === true;
     if (
@@ -2159,7 +2158,7 @@ export function App() {
                 setAutoLaunchSeconds(null);
               }}
               onQuickTokenChange={setQuickToken}
-              onQuickModeChange={setQuickMode}
+              onQuickModeChange={selectQuickMode}
               quickModelFamilies={quickModelFamilies}
               onQuickModelFamilyChange={(family, checked) => {
                 setQuickModelFamilies((current) => ({ ...current, [family]: checked }));
@@ -2414,7 +2413,7 @@ function LaunchPanel({
                   onClick={() => onQuickModeChange("mixedApi")}
                 >
                   <strong>混合 API 模式</strong>
-                  <span>保留官方登录态，并混入 API Key。</span>
+                  <span>新对话可在模型菜单选择官方或 SCD_Ai。</span>
                 </button>
               </div>
             </div>
@@ -3320,10 +3319,12 @@ function SessionsScreen({
                     <span>{session.modelProvider || "provider 未记录"}</span>
                     <span>{formatTime(session.updatedAtMs ?? 0)}</span>
                   </div>
-                  <Button variant="outline" onClick={() => void actions.deleteLocalSession(session)}>
-                    <Trash2 className="h-4 w-4" />
-                    删除
-                  </Button>
+                  <div className="session-actions">
+                    <Button variant="outline" onClick={() => void actions.deleteLocalSession(session)}>
+                      <Trash2 className="h-4 w-4" />
+                      删除
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>

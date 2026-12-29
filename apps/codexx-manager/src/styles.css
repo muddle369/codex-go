@@ -2056,6 +2056,12 @@ body {
     background-color var(--motion-normal) var(--motion-ease);
 }
 
+.session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .session-row:hover {
   border-color: hsl(var(--primary) / 0.32);
   background: hsl(var(--accent) / 0.45);

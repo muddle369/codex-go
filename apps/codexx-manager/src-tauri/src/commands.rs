@@ -1116,7 +1116,7 @@ pub async fn sync_providers_now(target_provider: Option<String>) -> CommandResul
         "manager.sync_providers_now.before",
     );
     let result = tauri::async_runtime::spawn_blocking(move || {
-        codexx_data::run_provider_sync_with_target(None, target_provider.as_deref())
+        codexx_data::provider_sync::run_provider_sync_within_channel(None, target_provider.as_deref())
     })
     .await
     .map_err(|error| anyhow::anyhow!("provider sync task failed: {error}"));

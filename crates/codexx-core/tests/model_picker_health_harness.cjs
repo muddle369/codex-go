@@ -3,14 +3,20 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(process.argv[2], "utf8");
-const functions = ["normalizeCodexGoModelHealth", "codexGoModelHealthTone"].map((name) => {
+const functions = ["normalizeCodexGoModelHealth", "codexGoModelHealthTone", "codexGoPickerModelLabel"].map((name) => {
   const start = source.indexOf(`  function ${name}(`);
   assert.notEqual(start, -1, `missing production function: ${name}`);
   return source.slice(start, source.indexOf("\n  }\n", start) + 5);
 });
-const { normalizeCodexGoModelHealth: normalize, codexGoModelHealthTone: tone } = vm.runInNewContext(
-  `${functions.join("\n")}\n({ normalizeCodexGoModelHealth, codexGoModelHealthTone })`,
+const { normalizeCodexGoModelHealth: normalize, codexGoModelHealthTone: tone, codexGoPickerModelLabel: identify } = vm.runInNewContext(
+  `${functions.join("\n")}\n({ normalizeCodexGoModelHealth, codexGoModelHealthTone, codexGoPickerModelLabel })`,
 );
+const scd = { id: "codexx-quick" };
+assert.deepEqual({ ...identify("gpt-5.4 · 官方", scd) }, { name: "gpt-5.4", channel: "official" });
+assert.deepEqual({ ...identify("gpt-5.4 · SCD_Ai", scd) }, { name: "gpt-5.4", channel: "api" });
+assert.deepEqual({ ...identify("gpt_6_sol_u · SCD_Ai", scd) }, { name: "gpt_6_sol_u", channel: "api" });
+assert.deepEqual({ ...identify("gpt-5.4 · Another API", { id: "other", name: "Another API" }) }, { name: "gpt-5.4", channel: "api" });
+assert.deepEqual({ ...identify("gpt-5.4 · 官方", false) }, { name: "gpt-5.4 · 官方", channel: "" });
 
 const start = Date.parse("2026-12-15T08:00:00Z");
 const hour = 3600000;

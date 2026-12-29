@@ -5,6 +5,43 @@ use codexx_core::settings::{
 };
 
 #[test]
+fn quick_mixed_switch_preserves_upstream_across_settings_round_trips() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex");
+    std::fs::create_dir(&home).unwrap();
+    let store = SettingsStore::new(temp.path().join("settings.json"));
+    let base_url = codexx_core::brand::OFFICIAL_RELAY_BASE_URL;
+    let token = "fixture-scd-key";
+    let auth = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"official-fixture"}}"#;
+    let auth_path = home.join("auth.json");
+    std::fs::write(&auth_path, auth).unwrap();
+    let mut profile = pure_profile("codexx-quick", base_url, token);
+    profile.relay_mode = RelayMode::Official;
+    profile.official_mix_api_key = true;
+    profile.auth_contents = "{}".to_string();
+    profile.model_list = "gpt-5.4".to_string();
+    profile.config_contents.push_str(&format!("experimental_bearer_token = \"{token}\"\n"));
+    codexx_core::relay_config::normalize_relay_profile_for_storage(&mut profile).unwrap();
+    let next = BackendSettings {
+        active_relay_id: profile.id.clone(),
+        relay_profiles: vec![profile],
+        ..BackendSettings::default()
+    };
+
+    let result = switch_relay_profile_in_home(&store, &home, next, "").unwrap();
+    let stored = store.load().unwrap().active_relay_profile();
+    assert!(result.configured);
+    assert_eq!(stored.base_url, base_url);
+    assert_eq!(stored.upstream_base_url, base_url);
+    assert_eq!(stored.api_key, token);
+    assert!(!stored.config_contents.contains("codexgo-mixed"));
+    assert_eq!(std::fs::read_to_string(auth_path).unwrap(), auth);
+    let live = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(live.contains("http://127.0.0.1:58321/codexgo-mixed/v1"));
+    assert!(!live.contains(token));
+}
+
+#[test]
 fn switch_rolls_back_active_settings_when_live_write_fails() {
     let temp = tempfile::tempdir().unwrap();
     let store = SettingsStore::new(temp.path().join("settings.json"));

@@ -307,7 +307,9 @@ where
 
     let result: anyhow::Result<LaunchHandle> = async {
         let home = crate::relay_config::default_codex_home_dir();
-        if settings.provider_sync_enabled {
+        let quick_mixed = settings.relay_profiles_enabled
+            && crate::mixed_relay::enabled_for(&settings.active_relay_profile());
+        if settings.provider_sync_enabled && !quick_mixed {
             crate::codex_app_state::capture_app_state_snapshot_nonfatal(&home, "launcher.before");
             hooks.run_provider_sync().await?;
             crate::codex_app_state::sync_app_state_after_provider_switch_nonfatal(
@@ -942,7 +944,21 @@ async fn handle_helper_connection(
         .await;
     }
 
-    if crate::protocol_proxy::is_responses_proxy_path(path) && method == "POST" {
+    let mixed = path.starts_with(crate::mixed_relay::PATH);
+    if (mixed || crate::protocol_proxy::is_responses_proxy_path(path)) && method == "POST" {
+        let local_key = header_value_from_headers(&request_headers, crate::mixed_relay::HEADER);
+        let authorization = header_value_from_headers(&request_headers, "authorization");
+        let account_id = header_value_from_headers(&request_headers, "chatgpt-account-id");
+        let thread_id = header_value_from_headers(&request_headers, "thread-id");
+        let mixed_request = mixed.then_some(crate::mixed_relay::Request {
+            body: request_body.as_ref(),
+            path,
+            local_key: local_key.as_deref().unwrap_or_default(),
+            authorization: authorization.as_deref().unwrap_or_default(),
+            account_id: account_id.as_deref().unwrap_or_default(),
+            thread_id: thread_id.as_deref().unwrap_or_default(),
+            user_agent: request_user_agent.as_deref().unwrap_or_default(),
+        });
         return handle_protocol_proxy_connection(
             &mut stream,
             request_body.as_ref(),
@@ -950,6 +966,7 @@ async fn handle_helper_connection(
             method,
             path,
             remote_addr_text,
+            mixed_request,
         )
         .await;
     }
@@ -1280,15 +1297,23 @@ async fn handle_protocol_proxy_connection(
     method: &str,
     path: &str,
     remote_addr_text: Option<String>,
+    mixed_request: Option<crate::mixed_relay::Request<'_>>,
 ) -> anyhow::Result<()> {
     let request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
-    let upstream = match crate::protocol_proxy::open_responses_proxy_request_for_path(
-        request_body,
-        request_user_agent,
-        path,
-    )
-    .await
-    {
+    let upstream_result = if let Some(request) = mixed_request {
+        let settings = SettingsStore::default().load().unwrap_or_default();
+        let profile = settings.active_relay_profile();
+        if settings.relay_profiles_enabled && crate::mixed_relay::enabled_for(&profile) {
+            let home = crate::relay_config::default_codex_home_dir();
+            let api_key = crate::relay_config::relay_profile_api_key(&profile);
+            crate::mixed_relay::forward(&home, &profile, &api_key, request).await
+        } else {
+            Err(anyhow::anyhow!("混合网关未启用，请重新启动 Codex。"))
+        }
+    } else {
+        crate::protocol_proxy::open_responses_proxy_request_for_path(request_body, request_user_agent, path).await
+    };
+    let upstream = match upstream_result {
         Ok(upstream) => upstream,
         Err(error) => {
             let body = serde_json::to_vec(&serde_json::json!({

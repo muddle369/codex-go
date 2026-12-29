@@ -5184,7 +5184,7 @@
   }
 
   function codexPlusModelUnlockEnabled() {
-    return !!codexPlusSettings().modelWhitelistUnlock;
+    return !mixedGatewayRelayProfile(codexPlusBackendSettings) && !!codexPlusSettings().modelWhitelistUnlock;
   }
 
   function codexPlusModelNames() {
@@ -5513,11 +5513,30 @@
     });
   }
 
+  function activePickerRelayProfile(settings) {
+    if (settings?.relayProfilesEnabled !== true || !Array.isArray(settings.relayProfiles)) return null;
+    return settings.relayProfiles.find((item) => item?.id === settings.activeRelayId) ?? null;
+  }
+
+  function mixedGatewayRelayProfile(settings) {
+    const profile = activePickerRelayProfile(settings);
+    return profile?.relayMode === "official" && profile.officialMixApiKey === true
+      && (profile.protocol ?? "responses") === "responses"
+      && (profile.id === "codexx-quick" || Boolean(profile.modelList?.trim())) ? profile : null;
+  }
+
+  function scdModelPickerEnabled(settings) {
+    const profile = activePickerRelayProfile(settings);
+    return profile?.id === "codexx-quick"
+      && (profile.relayMode === "pureApi" || Boolean(mixedGatewayRelayProfile(settings)));
+  }
+
   function patchAppServerModelMessages() {
     if (window.__codexPlusModelMessagePatchInstalled) return;
     window.__codexPlusModelMessagePatchInstalled = true;
     window.addEventListener("codex-message-from-view", (event) => {
       try {
+        if (mixedGatewayRelayProfile(codexPlusBackendSettings)) return;
         const detail = event?.detail;
         const request = detail?.request;
         if (detail?.type === "mcp-request" && request?.method === "model/list") {
@@ -5567,6 +5586,7 @@
 
   function patchAppServerModelResult(method, result) {
     if (!["list-models-for-host", "model/list"].includes(method)) return result;
+    if (mixedGatewayRelayProfile(codexPlusBackendSettings)) return result;
     try {
       const modelArrays = [result, result?.data, result?.models].filter(Array.isArray);
       const beforeCounts = modelArrays.map((models) => models.length);
@@ -5981,10 +6001,19 @@
     return rate == null ? "empty" : rate < 60 ? "low" : rate < 90 ? "medium" : "high";
   }
 
+  function codexGoPickerModelLabel(label, profile) {
+    if (!profile) return { name: label, channel: "" };
+    const providerName = profile.name?.trim();
+    const apiLabel = profile.id === "codexx-quick" ? "SCD_Ai" : providerName && providerName !== "官方" ? providerName : "API";
+    for (const [suffix, channel] of [[` · ${apiLabel}`, "api"], [" · 官方", "official"]]) {
+      if (label.endsWith(suffix)) return { name: label.slice(0, -suffix.length).trim(), channel };
+    }
+    return { name: label, channel: "" };
+  }
+
   function installCodexGoModelPicker() {
     window.__codexGoModelPickerCleanup?.();
     const selector = '[role="menu"][class*="ModelPickerDropdownContent"]';
-    const quickProfileId = "codexx-quick";
     const families = ["GPT", "Claude", "Gemini", "Grok", "其他"];
     const abort = new AbortController();
     const events = { capture: true, signal: abort.signal };
@@ -6013,6 +6042,7 @@
       .codex-go-picker-switch[aria-checked="true"] span::after { left:12px }
       .codex-go-picker-columns { display:grid;grid-template-columns:minmax(50px,var(--cg-family)) minmax(63px,var(--cg-series)) minmax(0,1fr);border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:8px;flex:1;min-height:0;overflow:hidden }
       .codex-go-picker-columns[data-flat] { grid-template-columns:minmax(0,1fr) }
+      .codex-go-picker-columns[data-official] { grid-template-columns:minmax(60px,var(--cg-family)) minmax(0,1fr) }
       .codex-go-picker-column { min-width:0;overflow:auto;overscroll-behavior:contain;padding:3px;scrollbar-width:thin }
       .codex-go-picker-columns:not([data-flat])>.codex-go-picker-column:nth-child(2),.codex-go-picker-columns:not([data-flat])>.codex-go-picker-column:nth-child(3) { scrollbar-gutter:stable }
       .codex-go-picker-column+.codex-go-picker-column { border-left:1px solid color-mix(in srgb,currentColor 11%,transparent) }
@@ -6074,7 +6104,8 @@
       const source = menu.querySelector('[role="menuitemradio"]')?.parentElement;
       if (!source || source.querySelector(".codex-go-picker")) return;
       const nativeRows = () => Array.from(source.querySelectorAll(':scope > [role="menuitemradio"]'));
-      const quick = codexPlusBackendSettings.relayProfilesEnabled !== false && codexPlusBackendSettings.activeRelayId === quickProfileId;
+      const quick = scdModelPickerEnabled(codexPlusBackendSettings);
+      const mixed = mixedGatewayRelayProfile(codexPlusBackendSettings);
       const panel = document.createElement("div");
       panel.className = "codex-go-picker";
       menu.dataset.codexGoPicker = "";
@@ -6104,20 +6135,23 @@
         const offsets = Array.from(columns.children, (node) => node.scrollTop);
         const query = input.value.trim().toLowerCase();
         const models = nativeRows().map((native) => {
-          const name = (native.querySelector('[data-menu-row-content] .truncate.whitespace-nowrap')?.textContent ?? native.textContent).trim();
-          const family = families.find((label) => name.toLowerCase().startsWith(label.toLowerCase())) ?? "其他";
+          const label = (native.querySelector('[data-menu-row-content] .truncate.whitespace-nowrap')?.textContent ?? native.textContent).trim();
+          const { name, channel } = codexGoPickerModelLabel(label, mixed);
+          const family = channel === "official" ? "官方"
+            : families.find((family) => name.toLowerCase().startsWith(family.toLowerCase())) ?? "其他";
           const split = name.lastIndexOf("_");
-          const variant = split > name.indexOf("_") ? name.slice(split + 1) : "";
+          const variant = channel !== "official" && split > name.indexOf("_") ? name.slice(split + 1) : "";
           const series = variant ? name.slice(0, split) : name;
           const prefix = `${family.toLowerCase()}_`;
-          return { native, name, family, series, short: series.toLowerCase().startsWith(prefix) ? series.slice(prefix.length) : series, variant };
+          return { native, label, name, channel, family, series, short: series.toLowerCase().startsWith(prefix) ? series.slice(prefix.length) : series, variant };
         }).filter(({ name }) => name);
         const selected = models.find(({ native }) => native.getAttribute("aria-checked") === "true");
-        const matches = models.filter(({ name, family }) => name.toLowerCase().includes(query) || family.toLowerCase().includes(query));
+        const matches = models.filter(({ label, family }) => label.toLowerCase().includes(query) || family.toLowerCase().includes(query));
         const grouped = quick && aggregate;
-        const showFamilies = families.filter((family) => matches.some((model) => model.family === family));
+        const showFamilies = (mixed ? ["官方", ...families] : families).filter((family) => matches.some((model) => model.family === family));
         const wantedFamily = familyChoice ?? selected?.family;
         const family = showFamilies.includes(wantedFamily) ? wantedFamily : showFamilies[0];
+        const official = grouped && family === "官方";
         const members = matches.filter((model) => model.family === family);
         const series = Array.from(new Map(members.map((model) => [model.series, model.short]))).sort(([left], [right]) => collator.compare(right, left));
         const wantedSeries = seriesChoice ?? selected?.series;
@@ -6127,11 +6161,13 @@
         const second = width(series.map(([, label]) => label), 85, 223, 29);
         const third = width(variants.map(({ variant, name }) => variant || name), 122, 238, 90);
         const reservedSecond = second + 12;
-        const total = grouped ? first + reservedSecond + third + 23 : width(matches.map(({ name }) => name), 288.4, 477, quick ? 112 : 54);
+        const total = official ? first + width(members.map(({ name }) => name), 200, 360, 48)
+          : grouped ? first + reservedSecond + third + 23 : width(matches.map(({ label }) => label), 288.4, 477, quick ? 112 : 54);
         menu.style.setProperty("--cg-picker-width", `${total}px`);
         columns.style.setProperty("--cg-family", `${first}px`);
         columns.style.setProperty("--cg-series", `${Math.min(reservedSecond, 477 - first - 140)}px`);
         columns.toggleAttribute("data-flat", !grouped);
+        columns.toggleAttribute("data-official", official);
         toggle.setAttribute("aria-checked", String(aggregate));
         function column(label) {
           const node = element("div", "column");
@@ -6148,18 +6184,18 @@
           row.append(element("span", "label", label));
           return row;
         }
-        function modelButton(model, short) {
-          const row = button(short && model.variant ? model.variant : model.name, `model:${model.name}`, selected?.native === model.native);
-          row.title = model.name;
-          row.setAttribute("aria-label", model.name);
+        function modelButton(model, label) {
+          const row = button(label, `model:${model.channel}:${model.name}`, selected?.native === model.native);
+          row.title = model.label;
+          row.setAttribute("aria-label", model.label);
           row.disabled = model.native.getAttribute("aria-disabled") === "true" || model.native.hasAttribute("data-disabled");
           if (selected?.native === model.native) row.append(element("span", "", "✓"));
-          if (quick) row.append(health(model.name));
+          if (quick && (!mixed || model.channel === "api")) row.append(health(model.name));
           row.addEventListener("click", () => { if (model.native.isConnected) model.native.click(); });
           return row;
         }
         if (grouped) {
-          const familyColumn = column("家族"), seriesColumn = column("系列"), variantColumn = column("变体");
+          const familyColumn = column("家族");
           for (const name of showFamilies) {
             const key = `family:${name}`;
             const row = button(name, key, name === family);
@@ -6167,20 +6203,27 @@
             row.addEventListener("click", () => { familyChoice = name; seriesChoice = ""; render(1, key); });
             familyColumn.append(row);
           }
-          for (const [name, label] of series) {
-            const key = `series:${name}`;
-            const row = button(label, key, name === chosen);
-            row.title = name;
-            row.append(element("span", "", "›"));
-            row.addEventListener("click", () => { familyChoice = family; seriesChoice = name; render(2, key); });
-            seriesColumn.append(row);
-          }
-          variantColumn.append(...variants.map((model) => modelButton(model, true)));
           if (!matches.length) familyColumn.append(element("div", "empty", "无匹配"));
-          columns.replaceChildren(familyColumn, seriesColumn, variantColumn);
+          if (official) {
+            const officialColumn = column("官方模型");
+            officialColumn.append(...members.map((model) => modelButton(model, model.name)));
+            columns.replaceChildren(familyColumn, officialColumn);
+          } else {
+            const seriesColumn = column("系列"), variantColumn = column("变体");
+            for (const [name, label] of series) {
+              const key = `series:${name}`;
+              const row = button(label, key, name === chosen);
+              row.title = name;
+              row.append(element("span", "", "›"));
+              row.addEventListener("click", () => { familyChoice = family; seriesChoice = name; render(2, key); });
+              seriesColumn.append(row);
+            }
+            variantColumn.append(...variants.map((model) => modelButton(model, model.variant || model.name)));
+            columns.replaceChildren(familyColumn, seriesColumn, variantColumn);
+          }
         } else {
           const list = column("模型");
-          list.append(...matches.map((model) => modelButton(model, false)));
+          list.append(...matches.map((model) => modelButton(model, model.label)));
           if (!matches.length) list.append(element("div", "empty", "没有匹配的模型"));
           columns.replaceChildren(list);
         }

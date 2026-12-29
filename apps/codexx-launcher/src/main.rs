@@ -318,7 +318,9 @@ impl LaunchHooks for LauncherHooks {
     }
 
     async fn run_provider_sync(&self) -> anyhow::Result<()> {
-        let _ = tokio::task::spawn_blocking(|| codexx_data::run_provider_sync(None))
+        let _ = tokio::task::spawn_blocking(|| {
+            codexx_data::provider_sync::run_provider_sync_within_channel(None, None)
+        })
             .await
             .map_err(|error| anyhow::anyhow!("provider sync task failed: {error}"))?;
         Ok(())

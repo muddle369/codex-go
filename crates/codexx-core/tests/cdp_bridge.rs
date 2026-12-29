@@ -1154,6 +1154,26 @@ fn injection_script_renders_recent_model_health_buckets() {
 }
 
 #[test]
+fn injection_script_preserves_native_requests_in_mixed_login() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("renderer-inject.js");
+    std::fs::write(&script_path, assets::renderer_script()).unwrap();
+    let output = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/mixed_login_routing_harness.cjs"
+        ))
+        .arg(script_path)
+        .output()
+        .expect("node should run mixed login routing tests");
+    assert!(
+        output.status.success(),
+        "mixed login routing tests failed\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn injection_script_embeds_logo_from_bundled_png() {
     let script = assets::injection_script(57321);
     let assignment = script

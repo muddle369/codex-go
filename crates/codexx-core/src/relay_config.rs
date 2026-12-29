@@ -218,8 +218,10 @@ pub fn relay_config_status_from_home(home: &Path) -> RelayConfigStatus {
         .unwrap_or(false);
     RelayConfigStatus {
         configured: root_provider.is_some()
-            && requires_openai_auth
-            && (has_bearer_token || codex_auth_api_key(&auth_contents).is_some())
+            && (has_bearer_token
+                || (requires_openai_auth && codex_auth_api_key(&auth_contents).is_some())
+                || (root_provider.as_deref() == Some(crate::mixed_relay::PROVIDER)
+                    && chatgpt_auth_status_from_home(home).authenticated))
             && has_base_url,
         requires_openai_auth,
         has_bearer_token,
@@ -357,7 +359,7 @@ pub fn apply_relay_profile_files_to_home_with_context(
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config(profile)?;
+    let profile_config = complete_relay_profile_config(profile, true)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
@@ -388,12 +390,17 @@ pub fn apply_relay_profile_to_home_with_switch_rules_and_computer_use_guard(
     common_config_contents: &str,
     preserve_computer_use_guard: bool,
 ) -> anyhow::Result<RelayApplyResult> {
+    let gateway = crate::mixed_relay::enabled_for(profile);
+    anyhow::ensure!(
+        !gateway || chatgpt_auth_status_from_home(home).authenticated,
+        "混合 API 模式需要先在 Codex 中完成 ChatGPT 官方登录。"
+    );
     let selected_common = if profile.use_common_config {
         filter_common_config_for_profile(common_config_contents, profile)?
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config(profile)?;
+    let profile_config = complete_relay_profile_config(profile, true)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_common =
         preserve_unmanaged_live_context_entries(home, &config_with_common, common_config_contents)?;
@@ -405,7 +412,21 @@ pub fn apply_relay_profile_to_home_with_switch_rules_and_computer_use_guard(
     let config_with_catalog =
         apply_profile_model_catalog_to_config(home, profile, &config_with_limits)?.0;
 
-    if profile.relay_mode == crate::settings::RelayMode::PureApi {
+    if gateway {
+        let auth_bytes = pure_api_auth_json_removed(home)?;
+        let backup_path = write_codex_live_atomic(
+            home,
+            Some(&config_with_catalog),
+            auth_bytes.as_deref(),
+            preserve_computer_use_guard,
+        )?;
+        let status = relay_config_status_from_home(home);
+        Ok(RelayApplyResult {
+            config_path: status.config_path,
+            backup_path,
+            configured: status.configured,
+        })
+    } else if profile.relay_mode == crate::settings::RelayMode::PureApi {
         apply_relay_files_to_home_with_computer_use_guard(
             home,
             &config_with_catalog,
@@ -433,7 +454,7 @@ pub fn apply_relay_profile_config_to_home_with_context(
     } else {
         String::new()
     };
-    let profile_config = complete_relay_profile_config(profile)?;
+    let profile_config = complete_relay_profile_config(profile, true)?;
     let config_with_common = merge_common_config_into_config(&profile_config, &selected_common)?;
     let config_with_limits = apply_context_limits_to_config(
         &config_with_common,
@@ -447,7 +468,7 @@ pub fn apply_relay_profile_config_to_home_with_context(
 
 const CODEXGO_MODEL_CATALOG_PREFIX: &str = "codexgo-";
 
-fn managed_model_catalog_relative_path(profile: &RelayProfile) -> String {
+pub(crate) fn managed_model_catalog_relative_path(profile: &RelayProfile) -> String {
     let safe_id = profile
         .id
         .chars()
@@ -535,6 +556,8 @@ fn apply_profile_model_catalog_to_config(
         .get("model_catalog_json")
         .and_then(Item::as_str)
         .map(ToString::to_string);
+    let mixed = crate::mixed_relay::enabled_for(profile)
+        && active_provider_id(&doc).as_deref() == Some(crate::mixed_relay::PROVIDER);
 
     if profile.model_list.trim().is_empty() {
         if current_pointer
@@ -551,6 +574,7 @@ fn apply_profile_model_catalog_to_config(
         .as_deref()
         .is_some_and(|pointer| !is_codexgo_model_catalog_pointer(home, pointer))
     {
+        anyhow::ensure!(!mixed, "混合 API 模式需要使用 CodexGO 的双渠道模型目录，请先移除自定义模型目录配置。");
         return Ok((config_text.to_string(), false));
     }
 
@@ -566,7 +590,12 @@ fn apply_profile_model_catalog_to_config(
     }
 
     let fallback_window = crate::model_suffix::parse_window_token(&profile.context_window);
-    let catalog_json = crate::model_suffix::build_model_catalog_json(&entries, fallback_window);
+    let (catalog_json, mixed_default) = if mixed {
+        let (catalog, default_model) = crate::mixed_relay::catalog(home, profile)?;
+        (catalog, Some(default_model))
+    } else {
+        (crate::model_suffix::build_model_catalog_json(&entries, fallback_window), None)
+    };
     let relative = managed_model_catalog_relative_path(profile);
     let catalog_path = home.join(&relative);
     if let Some(parent) = catalog_path.parent() {
@@ -584,9 +613,16 @@ fn apply_profile_model_catalog_to_config(
     if config_changed {
         doc["model_catalog_json"] = toml_edit::value(pointer);
     }
+    let model_changed = mixed_default.is_some_and(|default_model| {
+        if doc.get("model").and_then(Item::as_str) == Some(default_model.as_str()) {
+            return false;
+        }
+        doc["model"] = toml_edit::value(default_model);
+        true
+    });
     Ok((
         normalize_optional_toml(doc),
-        catalog_changed || config_changed,
+        catalog_changed || config_changed || model_changed,
     ))
 }
 
@@ -864,7 +900,14 @@ pub fn backfill_relay_profile_from_home(
     home: &Path,
     profile: &mut RelayProfile,
 ) -> anyhow::Result<()> {
-    profile.config_contents = read_optional_text(&home.join("config.toml"))?;
+    let live_config = read_optional_text(&home.join("config.toml"))?;
+    if crate::mixed_relay::enabled_for(profile)
+        && root_key_string(&live_config, "model_provider").as_deref() == Some(crate::mixed_relay::PROVIDER)
+    {
+        sync_context_limits_from_config(profile, &live_config);
+        return Ok(());
+    }
+    profile.config_contents = live_config;
     profile.auth_contents = read_optional_text(&home.join("auth.json"))?;
     let live_config = profile.config_contents.clone();
     sync_context_limits_from_config(profile, &live_config);
@@ -882,6 +925,12 @@ pub fn backfill_relay_profile_from_home_with_common(
     common_config_contents: &mut String,
 ) -> anyhow::Result<()> {
     let live_config = read_optional_text(&home.join("config.toml"))?;
+    if crate::mixed_relay::enabled_for(profile)
+        && root_key_string(&live_config, "model_provider").as_deref() == Some(crate::mixed_relay::PROVIDER)
+    {
+        sync_context_limits_from_config(profile, &live_config);
+        return Ok(());
+    }
     let template_config = profile.config_contents.clone();
     let template_auth = profile.auth_contents.clone();
     profile.config_contents = if profile.use_common_config {
@@ -2118,7 +2167,7 @@ pub fn relay_profile_model(profile: &RelayProfile) -> String {
         .unwrap_or_else(|| profile.model.trim().to_string())
 }
 
-fn relay_profile_base_url(profile: &RelayProfile) -> String {
+pub(crate) fn relay_profile_base_url(profile: &RelayProfile) -> String {
     if profile.relay_mode == crate::settings::RelayMode::Aggregate {
         return crate::protocol_proxy::local_responses_proxy_base_url(
             crate::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT,
@@ -2140,6 +2189,17 @@ fn relay_profile_base_url(profile: &RelayProfile) -> String {
     let provider_base_url = provider_string_from_config(&profile.config_contents, "base_url")
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_default();
+    if crate::mixed_relay::enabled_for(profile)
+        && provider_base_url == crate::mixed_relay::base_url()
+        && root_key_string(&profile.config_contents, "model_provider").as_deref()
+            == Some(crate::mixed_relay::PROVIDER)
+    {
+        return [profile.upstream_base_url.trim(), profile.base_url.trim()]
+            .into_iter()
+            .find(|url| !url.is_empty() && *url != provider_base_url)
+            .unwrap_or_default()
+            .to_owned();
+    }
     if profile.protocol == RelayProtocol::ChatCompletions
         && provider_base_url
             == crate::protocol_proxy::local_responses_proxy_base_url(
@@ -2154,7 +2214,7 @@ fn relay_profile_base_url(profile: &RelayProfile) -> String {
     }
 }
 
-fn relay_profile_api_key(profile: &RelayProfile) -> String {
+pub(crate) fn relay_profile_api_key(profile: &RelayProfile) -> String {
     if profile.relay_mode == crate::settings::RelayMode::Aggregate {
         return "codex-plus-aggregate".to_string();
     }
@@ -2175,13 +2235,43 @@ fn relay_profile_api_key(profile: &RelayProfile) -> String {
         .unwrap_or_else(|| profile.api_key.trim().to_string())
 }
 
-fn complete_relay_profile_config(profile: &RelayProfile) -> anyhow::Result<String> {
+fn complete_relay_profile_config(profile: &RelayProfile, live: bool) -> anyhow::Result<String> {
     let mut doc = parse_toml_document(&profile.config_contents)?;
+    let base_url = relay_profile_base_url(profile);
+    let api_key = relay_profile_api_key(profile);
+    let mixed = profile.relay_mode == crate::settings::RelayMode::Official
+        && profile.official_mix_api_key;
+    let scd_ai_mixed = mixed
+        && base_url.trim().trim_end_matches('/') == crate::brand::OFFICIAL_RELAY_BASE_URL
+        && !api_key.trim().is_empty();
+    let mixed_gateway = crate::mixed_relay::enabled_for(profile);
+    let gateway = live && mixed_gateway;
+    if gateway || (mixed_gateway && profile.id == "codexx-quick") {
+        anyhow::ensure!(!api_key.is_empty(), "混合 API 模式需要当前供应商的有效 API 令牌");
+        anyhow::ensure!(
+            profile.id != "codexx-quick" || scd_ai_mixed,
+            "SCD_Ai 混合 API 模式需要使用默认 API 地址"
+        );
+        crate::mixed_relay::validate_api_base(&base_url)?;
+        let (models, windows) = crate::model_suffix::migrate_model_list_with_suffixes(&profile.model_list);
+        anyhow::ensure!(
+            !crate::model_suffix::collect_catalog_entries(&models, &windows, "").is_empty(),
+            "混合 API 模式需要至少一个三方 API 模型"
+        );
+    }
     update_remote_control_openai_base_url(
         &mut doc,
-        profile.relay_mode == crate::settings::RelayMode::Official && profile.official_mix_api_key,
+        mixed && !mixed_gateway && !scd_ai_mixed,
     );
-    let provider_id = active_or_default_provider_id(&doc);
+    let provider_id = if gateway {
+        crate::mixed_relay::PROVIDER.to_owned()
+    } else if mixed_gateway
+        && active_provider_id(&doc).as_deref() == Some(crate::mixed_relay::PROVIDER)
+    {
+        RELAY_PROVIDER.to_owned()
+    } else {
+        active_or_default_provider_id(&doc)
+    };
     set_provider_id(&mut doc, &provider_id);
 
     let model = relay_profile_model(profile);
@@ -2189,8 +2279,6 @@ fn complete_relay_profile_config(profile: &RelayProfile) -> anyhow::Result<Strin
         doc["model"] = toml_edit::value(model.trim());
     }
 
-    let base_url = relay_profile_base_url(profile);
-    let api_key = relay_profile_api_key(profile);
     doc.as_table_mut().remove(CHAT_UPSTREAM_BASE_URL_KEY);
     retain_only_provider_table(&mut doc, &provider_id);
     for legacy_provider in LEGACY_RELAY_PROVIDERS {
@@ -2215,7 +2303,23 @@ fn complete_relay_profile_config(profile: &RelayProfile) -> anyhow::Result<Strin
     {
         provider["wire_api"] = toml_edit::value("responses");
     }
-    if provider
+    if gateway {
+        provider["name"] = toml_edit::value("CodexGO 混合模式");
+        provider["requires_openai_auth"] = toml_edit::value(true);
+        provider["wire_api"] = toml_edit::value("responses");
+        provider["base_url"] = toml_edit::value(crate::mixed_relay::base_url());
+        let mut headers = toml_edit::InlineTable::new();
+        headers.insert(crate::mixed_relay::HEADER, crate::mixed_relay::local_key(&api_key).into());
+        provider["http_headers"] = toml_edit::value(headers);
+        provider.remove("experimental_bearer_token");
+        let mut legacy = provider.clone();
+        legacy["name"] = toml_edit::value("三方 API 旧对话");
+        legacy["base_url"] = toml_edit::value(crate::mixed_relay::legacy_api_base_url());
+        *ensure_provider_table(&mut doc, RELAY_PROVIDER)? = legacy;
+        return Ok(move_model_providers_before_profiles(&ensure_trailing_newline(doc.to_string())));
+    } else if scd_ai_mixed {
+        provider["requires_openai_auth"] = toml_edit::value(false);
+    } else if provider
         .get("requires_openai_auth")
         .and_then(Item::as_bool)
         .is_none()
@@ -2271,7 +2375,7 @@ pub fn normalize_relay_profile_for_storage(profile: &mut RelayProfile) -> anyhow
         || profile.relay_mode == crate::settings::RelayMode::PureApi
         || profile.official_mix_api_key
     {
-        profile.config_contents = complete_relay_profile_config(profile)?;
+        profile.config_contents = complete_relay_profile_config(profile, false)?;
     }
     if profile.relay_mode == crate::settings::RelayMode::PureApi
         && profile.auth_contents.trim().is_empty()

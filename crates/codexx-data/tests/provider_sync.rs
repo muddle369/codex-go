@@ -262,6 +262,37 @@ fn provider_sync_target_discovery_reads_all_session_meta_providers() {
 }
 
 #[test]
+fn channel_safe_sync_does_not_relabel_official_or_mixed_conversations() {
+    let fixture = tempdir().unwrap();
+    let home = fixture.path();
+    let rows = [
+        ("thread-official", "openai", 0),
+        ("thread-mixed", "codexgo-mixed", 0),
+        ("thread-api", "third-party", 0),
+    ];
+    let db_path = home.join("state_5.sqlite");
+    create_state_db_with_providers(&db_path, &rows);
+    let rollout = |thread_id| home.join(format!("sessions/rollout-{thread_id}.jsonl"));
+    for (id, provider, _) in rows {
+        write_rollout(&rollout(id), provider, id, "C:/workspace");
+    }
+    let sync = |target| codexx_data::provider_sync::run_provider_sync_within_channel(Some(home), Some(target));
+    let check = |thread_id, provider| {
+        let database = Connection::open(&db_path).unwrap();
+        let actual: String = database.query_row("SELECT model_provider FROM threads WHERE id = ?1", [thread_id], |row| row.get(0)).unwrap();
+        assert_eq!(actual, provider);
+        let record: serde_json::Value = serde_json::from_str(fs::read_to_string(rollout(thread_id)).unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(record["payload"]["model_provider"].as_str(), Some(provider));
+    };
+    assert_eq!(sync("custom").status, ProviderSyncStatus::Synced);
+    assert_eq!(sync("openai").status, ProviderSyncStatus::Synced);
+    assert_eq!(sync("codexgo-mixed").status, ProviderSyncStatus::Synced);
+    check("thread-official", "openai");
+    check("thread-mixed", "codexgo-mixed");
+    check("thread-api", "custom");
+}
+
+#[test]
 fn provider_sync_updates_rollout_sqlite_visibility_and_creates_backup() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join(".codex");

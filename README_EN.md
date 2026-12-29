@@ -31,6 +31,16 @@ After installation, open `CodexGO`:
 - If configuration exists, you can choose a provider profile, pure API / mixed API mode, and launch Codex.
 - In the management console, use `Quick Launch` in the sidebar to return to the launch card at any time.
 
+### Mixed API Mode
+
+Sign in to ChatGPT in Codex before enabling Mixed API Mode. The picker lists official models and models from the selected third-party provider, with labels to distinguish models that share a name. Failed requests never fall back to another route. Official and third-party conversations cannot switch categories. Existing third-party conversations can continue with the selected third-party provider without per-conversation approval. If it does not support the old model, choose another model. The conversation context may be sent to the selected provider when you resume.
+
+Mixed mode reads official models from Codex's local model cache and falls back to the bundled catalog if the cache is unavailable. After official mode refreshes the cache, restart in mixed mode to pick up the new catalog. Model access still depends on the official account's permissions.
+
+Mixed mode preserves Codex's sending restrictions. When your ChatGPT quota runs out, the native composer may block sending even if a third-party model is selected. Switch to `Pure API Mode` to keep using your third-party provider.
+
+Grouping is enabled by default only for SCD_Ai in pure API or mixed mode. Official models appear under `官方` (Official); SCD_Ai shows its family, series, variants, and success rates. Other providers use a searchable flat list.
+
 ## Features
 
 - Single App entry for quick launch and advanced configuration.
